@@ -22,8 +22,8 @@ DESTINATION = PLUGINS / "agy-usage"
 SIDECAR_ID = "agy-usage/composer"
 MARKER = ".agy-usage-release"
 PORT = 43827
-PAYLOAD = ("plugin.json", "composer_status.py", "cdp_guard.py", "usage.py", "dashboard.py", "file_actions.py", "prices.json", "pricing.py",
-           "mcp_config.json", "web", "skills", "runtime")
+PAYLOAD = ("plugin.json", "install.py", "composer_status.py", "cdp_guard.py", "usage.py", "dashboard.py", "file_actions.py", "workspace_activity.py", "updates.py", "prices.json", "pricing.py",
+           "quota_history.py", "mcp_config.json", "web", "skills", "runtime")
 
 
 def ensure_debug_port():

@@ -15,12 +15,16 @@ import re
 import socket
 import sqlite3
 from stat import S_ISREG
+from tempfile import NamedTemporaryFile
+from threading import Lock
 import time
 from urllib.parse import urlsplit
 
 from websocket import WebSocketException, create_connection
 
 from file_actions import file_action
+from updates import update_action
+from workspace_activity import recent_tools, tool_call, workspace_action
 from pricing import current_at, load_book, refresh_sources, title_key
 
 try:
@@ -29,9 +33,9 @@ except ImportError:  # older installs ship without the self-heal module
     def heal():
         return None
 
-from usage import (APP_DATA, LOOPBACK, ROOT, UUID, Usage, catalog_limit, catalog_selection,
-                   count_tokens, latest_usd_cny, message, model_catalog, model_family, model_label, model_text, nested,
-                   quota_snapshot, quotas_by_model, read_number, readonly, reference_total, seconds)
+from usage import (APP_DATA, LOOPBACK, ROOT, UUID, Usage, catalog_limit, catalog_selection, checkpoint_indexes, conversation_projects,
+                   count_tokens, executor_runs, latest_usd_cny, message, LaunchModelCatalog, model_family, model_label, nested,
+                   quota_snapshot, quotas_by_model, read_number, readonly, reference_total, report_options, seconds, wire_fields)
 
 
 DESKTOP_DATA = Path(os.environ["APPDATA"]) / "Antigravity"
@@ -41,7 +45,7 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 59
+BAR_VERSION = 65
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
 HTML = (WEB / "dashboard.html").read_text(encoding="utf-8").split("<body>", 1)[1].split("</body>", 1)[0]
 ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),
@@ -52,13 +56,21 @@ INSTALL = (
     + "\nwindow.__agyUsageStatus.install(" + ASSETS + ");"
     + "\ntry {" + VIEW + "\n} catch (error) { console.error('[agy-usage] dashboard bundle failed', error); }"
     + "\n" + (WEB / "file-menu.js").read_text(encoding="utf-8")
+    + "\n" + (WEB / "task-overview.js").read_text(encoding="utf-8")
+    + "\nwindow.__agyUsageStatus.installTaskOverview(" + json.dumps((WEB / "task-overview.css").read_text(encoding="utf-8")) + ");"
 )
 LOG = logging.getLogger("composer-status")
 CONNECTION_ERRORS = (OSError, ValueError, WebSocketException)
 
 
-def desktop_pages():
-    port = int((DESKTOP_DATA / "DevToolsActivePort").read_text().splitlines()[0])
+def desktop_launch():
+    marker = DESKTOP_DATA / "DevToolsActivePort"
+    lines = marker.read_text().splitlines()
+    return int(lines[0]), lines[1] if len(lines) > 1 and lines[1] else str(marker.stat().st_mtime_ns)
+
+
+def desktop_pages(launch=None):
+    port, _ = launch or desktop_launch()
     if not 1024 <= port <= 65535:
         return {}
     app_ports = set()
@@ -200,10 +212,9 @@ def native_task_checklist(db, turn):
         (turn, b"update_steps"),
     ):
         try:
-            call = nested(message(raw, (4,)), 4, (2, 3))
-            if call.get(2) != b"update_steps" or not isinstance(call.get(3), bytes):
+            name, payload = tool_call(raw)
+            if name != "update_steps":
                 continue
-            payload = json.loads(call[3])
         except ValueError:
             continue
         steps = payload.get("steps") if isinstance(payload, dict) else None
@@ -213,30 +224,15 @@ def native_task_checklist(db, turn):
         if any(state not in ("pending", "in_progress", "done") for state in states):
             continue
         return {"source": "native", "done": states.count("done"), "total": len(states),
-                "in_progress": states.count("in_progress")}
+                "in_progress": states.count("in_progress"),
+                "items": [{"state": step["status"], "title": str(step.get("description") or step.get("title")
+                           or step.get("content") or "未命名步骤")[:180]} for step in steps[:100]]}
     return {}
 
 
 def recorded_executor_routes(db):
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executor_metadata'").fetchone():
-        return ()
-    routes = []
-    for (raw,) in db.execute("SELECT data FROM executor_metadata"):
-        try:
-            # ExecutorMetadata.cascade_config.planner_config records the per-run pairing.
-            run = message(raw, (3, 10))
-            config = nested(run, 10, (1,))
-            planner = nested(config, 1, (1, 28, 60))
-            executor = nested(planner, 60, (1,))
-        except ValueError:
-            continue
-        end = read_number(run, 3)
-        planner_id = model_text(planner.get(28))
-        planner_tag = read_number(planner, 1)
-        executor_tag = read_number(executor, 1)
-        if end is not None and planner_id and planner_tag and executor_tag and planner_tag != executor_tag:
-            routes.append((end, planner_id, executor_tag))
-    return tuple(sorted(routes))
+    return tuple(sorted((end, planner_id, executor_tag) for _, end, planner_id, _, executor_tag in executor_runs(db)
+                        if end is not None and planner_id))
 
 
 def step_statistics(path):
@@ -244,26 +240,27 @@ def step_statistics(path):
         db.execute("BEGIN")
         inputs = db.execute("SELECT idx,metadata FROM steps WHERE step_type=14 ORDER BY idx").fetchall()
         raw_input = inputs[-1][1] if inputs else None
-        checkpoint = db.execute("SELECT max(idx) FROM steps WHERE step_type=23").fetchone()[0]
-        turns, steps, tool_time, compactions = 0, 0, 0, 0
+        checkpoints = checkpoint_indexes(db)
+        checkpoint = checkpoints[-1] if checkpoints else None
+        turns, steps, tool_time = 0, 0, 0
         for kind, raw in db.execute("SELECT step_type,metadata FROM steps WHERE status=3"):
             steps += 1
             turns += kind == 14
-            compactions += kind == 23
             metadata = message(raw, (1, 4, 8, 32))
             if 4 in metadata:
                 started = seconds(metadata, 32) or seconds(metadata, 1)
                 ended = seconds(metadata, 8)
                 if started and ended and ended >= started:
                     tool_time += ended - started
-        return {"turns": turns, "steps": steps, "tool_seconds": tool_time, "compactions": compactions,
+        return {"turns": turns, "steps": steps, "tool_seconds": tool_time, "compactions": len(checkpoints),
                 "_since": seconds(message(raw_input, (1,)), 1),
                 "_turns": tuple(idx for idx, _ in inputs), "_checkpoint": checkpoint,
                 "_executor_routes": recorded_executor_routes(db),
+                "_recent_tools": recent_tools(db, inputs[-1][0]) if inputs else [],
                 "_checklist": native_task_checklist(db, inputs[-1][0]) if inputs else {}}
 
 
-CHECKBOX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX/])\]\s+\S")
+CHECKBOX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX/\-])\]\s+(\S.*)")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 PLAN_FILE = re.compile(r"(?:.*[_-])?(?:task|tasks|plan)\.md(?:\.resolved(?:\.\d+)?)?", re.I)
 
@@ -274,15 +271,21 @@ def parsed_checklist(path, _stamp):
         content = stream.read(256_001)
     if len(content) > 256_000:
         return {}
-    marks = []
+    tasks = []
     fence = ""
     for line in content.decode("utf-8-sig", errors="replace").splitlines():
         boundary = FENCE.match(line)
         if boundary and (not fence or boundary[1][0] == fence[0] and len(boundary[1]) >= len(fence)):
             fence = "" if fence else boundary[1]
         elif not fence and (box := CHECKBOX.match(line)):
-            marks.append(box[1].lower())
-    return {"done": marks.count("x"), "total": len(marks), "in_progress": marks.count("/")} if marks else {}
+            mark = box[1].lower().replace("-", "/")
+            indent = len(line[:len(line) - len(line.lstrip())].expandtabs(4))
+            tasks.append((indent, mark, box[2][:180]))
+    leaves = [task for i, task in enumerate(tasks) if i + 1 == len(tasks) or tasks[i + 1][0] <= task[0]]
+    return {"done": sum(mark == "x" for _, mark, _ in leaves), "total": len(leaves),
+            "in_progress": sum(mark == "/" for _, mark, _ in leaves),
+            "items": [{"state": {"x": "done", "/": "in_progress"}.get(mark, "pending"), "title": title}
+                      for _, mark, title in leaves[:100]]} if leaves else {}
 
 
 def task_checklist(base, since):
@@ -315,16 +318,22 @@ def task_progress(app_data, conversation, stats, recent=None, prices=None):
     try:
         with readonly(app_data / "conversation_summaries.db") as db:
             row = db.execute(
-                "SELECT status,not_fully_idle FROM conversation_summaries WHERE conversation_id=?", (conversation,)
+                "SELECT status,not_fully_idle,killed,raw_summary FROM conversation_summaries WHERE conversation_id=?", (conversation,)
             ).fetchone()
             if row:
-                runtime, background = row
+                runtime, background, killed, raw = row
                 status = {
                     "CASCADE_RUN_STATUS_RUNNING": "running",
+                    "CASCADE_RUN_STATUS_BUSY": "running",
+                    "CASCADE_RUN_STATUS_CANCELING": "canceling",
                     "CASCADE_RUN_STATUS_WAITING_FOR_USER": "waiting",
                     "CASCADE_RUN_STATUS_IDLE": "idle",
                 }.get(runtime, "")
-    except (OSError, sqlite3.Error):
+                if killed:
+                    status = "canceled"
+                elif status == "idle" and not background:
+                    status = END_REASONS.get(message(raw, (28,)).get(28), status)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
         pass
     since = stats.get("_since")
     checklist = stats.get("_checklist") or task_checklist(app_data / "brain" / conversation, since)
@@ -335,11 +344,14 @@ def task_progress(app_data, conversation, stats, recent=None, prices=None):
                 phase = prices.route_phase(recent)
         except ValueError:
             pass
-    return {"state": status, "background": bool(background) and status == "idle", "last_phase": phase, **checklist}
+    return {"state": status, "background": bool(background) and status == "idle", "last_phase": phase,
+            "activity": stats.get("_recent_tools", []), "started": since, **checklist}
 
 
 IDLE = "CASCADE_RUN_STATUS_IDLE"
-WORKING = {"CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING"}
+IDLE_STATUSES = {IDLE, "CASCADE_RUN_STATUS_UNSPECIFIED"}
+CANCELING = "CASCADE_RUN_STATUS_CANCELING"
+WORKING = {"CASCADE_RUN_STATUS_RUNNING": "running", "CASCADE_RUN_STATUS_BUSY": "busy", CANCELING: "canceling"}
 # ExecutorTerminationReason: only terminal outcomes that can be shown to the user.
 END_REASONS = {
     1: "error", 2: "canceled", 3: "limit", 4: "success", 6: "limit",
@@ -347,17 +359,90 @@ END_REASONS = {
 }
 
 
+def waiting_kind(raw):
+    # CascadeTrajectorySummary.waiting_steps holds indexed Gemini steps.
+    step = nested(message(raw, (1,)), 1, (56, 94, 154))
+    interaction = nested(step, 56, (20, 21, 22, 23, 19))
+    if 154 in step or 22 in interaction or 20 in interaction:
+        return "reply"
+    if 19 in interaction or 21 in interaction:
+        return "approval"
+    notification = nested(step, 94, (1, 6, 7))
+    if notification.get(1) or notification.get(6):
+        return "review"
+    if notification.get(7):
+        return "reply"
+    return "approval" if 23 in interaction else "confirmation"
+
+
+SIDEBAR_FILE = APP_DATA / "plugin_data" / "agy-usage" / "sidebar.json"
+SIDEBAR_LOCK = Lock()
+SIDEBAR_LIMITS = (3, 6, 12, 0)
+
+
+def sidebar_settings():
+    try:
+        data = json.loads(SIDEBAR_FILE.read_bytes())
+        return {key: [item for item in data.get(key, []) if isinstance(item, str) and UUID.fullmatch(item)][:64]
+                for key in ("projects", "sessions")} | {"limit": data["limit"] if data.get("limit") in SIDEBAR_LIMITS else 6}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"projects": [], "sessions": [], "limit": 6}
+
+
+def sidebar_change(request):
+    with SIDEBAR_LOCK:
+        data = sidebar_settings()
+        kind, key = request.get("kind"), request.get("key")
+        if kind == "limit" and type(key) is int and key in SIDEBAR_LIMITS:
+            data["limit"] = key
+        elif kind in ("projects", "sessions") and isinstance(key, str) and UUID.fullmatch(key):
+            items = data[kind]
+            if key in items:
+                items.remove(key)
+            elif len(items) < 64:
+                items.append(key)
+        else:
+            return {"error": "无法识别侧栏项目或会话。"}
+        SIDEBAR_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=SIDEBAR_FILE.parent, delete=False) as out:
+            path = Path(out.name)
+            out.write(json.dumps(data).encode())
+        try:
+            path.replace(SIDEBAR_FILE)
+        finally:
+            path.unlink(missing_ok=True)
+        return {"settings": data}
+
+
+def sidebar_snapshot(app_data, activity):
+    membership, names = conversation_projects(app_data)
+    return {"settings": sidebar_settings(), "projects": names,
+            "sessions": [{**item, "project": membership.get(item["id"], "unassigned")} for item in activity["sessions"]]}
+
+
+def local_action(request, catalog=None):
+    if request.get("action") in {"transcript-search", "conversation-outputs", "bookmarks", "bookmark-save", "model-breakdown"}:
+        return workspace_action(request, catalog=catalog)
+    if request.get("action") == "sidebar-settings":
+        try:
+            return sidebar_change(request)
+        except OSError:
+            return {"error": "无法保存侧栏设置。"}
+    if request.get("action") in ("update-check", "update-install"):
+        return update_action(request["action"], request.get("version"))
+    return file_action(request)
+
+
 def conversation_activity(app_data):
     with readonly(app_data / "conversation_summaries.db") as db:
         rows = db.execute(
-            "SELECT conversation_id, title, status, not_fully_idle, killed, raw_summary FROM conversation_summaries "
-            "WHERE nesting_depth=0 AND parent_conversation_id='' "
-            "AND status IN ('CASCADE_RUN_STATUS_IDLE','CASCADE_RUN_STATUS_RUNNING',"
-            "'CASCADE_RUN_STATUS_BUSY','CASCADE_RUN_STATUS_CANCELING') "
+            "SELECT conversation_id, title, status, not_fully_idle, killed, raw_summary, "
+            "parent_conversation_id, nesting_depth FROM conversation_summaries "
             "ORDER BY last_modified_time DESC, conversation_id"
         ).fetchall()
-    running, completed = [], []
-    for cid, title, status, background, killed, raw in rows:
+    parents = {row[0]: row[6] for row in rows}
+    roots, child_pending, children = {}, {}, {}
+    for cid, title, status, background, killed, raw, parent, depth in rows:
         if not UUID.fullmatch(cid or ""):
             continue
         # Fields from the desktop's CascadeTrajectorySummary and ConversationAnnotations.
@@ -370,19 +455,54 @@ def conversation_activity(app_data):
             viewed = seconds(annotations, 7)
         except ValueError:
             continue
-        if annotations.get(4) or metadata.get(16) or source.get(3) or summary.get(22) in (22, 23):
+        if annotations.get(4) or metadata.get(16) or summary.get(22) in (22, 23):
             continue
-        item = {"id": cid, "title": title.strip() or "未命名会话"}
-        if not killed and (status in WORKING or status == IDLE and background):
-            running.append({**item, "background": status == IDLE})
-        elif (status == IDLE and not background and 8 not in summary and modified
+        if source.get(3) and not parent:
+            continue
+        waiting = ""
+        if not killed and status != CANCELING:
+            if 8 in summary:
+                try:
+                    first = next(data for field, data in wire_fields(raw) if field == 8)
+                    waiting = waiting_kind(first) if isinstance(first, bytes) else "confirmation"
+                except ValueError:
+                    waiting = "confirmation"
+            elif status == "CASCADE_RUN_STATUS_WAITING_FOR_USER":
+                waiting = "confirmation"
+        if parent or depth:
+            ancestor = parent
+            seen = {cid}
+            while ancestor in parents and ancestor not in seen and parents[ancestor]:
+                seen.add(ancestor)
+                ancestor = parents[ancestor]
+            if ancestor and ancestor not in seen:
+                if waiting:
+                    child_pending.setdefault(ancestor, waiting)
+                state = ("canceled" if killed else waiting or WORKING.get(status)
+                         or ("background" if background else END_REASONS.get(summary.get(28), "idle")))
+                children.setdefault(ancestor, []).append({"id": cid, "title": (title or "").strip() or "子智能体",
+                                                          "state": state, "modified": modified})
+            continue
+        item = {"id": cid, "title": (title or "").strip() or "未命名会话"}
+        roots[cid] = (item, status, background, killed, waiting, modified, viewed, summary, annotations)
+
+    pending, running, completed = [], [], []
+    for cid, (item, status, background, killed, waiting, modified, viewed, summary, annotations) in roots.items():
+        if not killed and status != CANCELING and (waiting or cid in child_pending):
+            pending.append({**item, "state": waiting or child_pending[cid], "subagent": not waiting})
+        elif not killed and status in WORKING:
+            running.append({**item, "state": WORKING[status]})
+        elif not killed and status in IDLE_STATUSES and background:
+            running.append({**item, "state": "background"})
+        elif (status in IDLE_STATUSES and not background and modified
               and (annotations.get(8) or int(modified) > (viewed or 0))):
             outcome = END_REASONS.get(summary.get(28))
             if killed or summary.get(25):
-                outcome = "canceled" if killed else "interrupted"
+                outcome = "canceled" if killed or outcome == "canceled" else "interrupted"
             if outcome:
                 completed.append({**item, "revision": modified, "outcome": outcome})
-    return {"running": running, "completed": completed}
+    return {"pending": pending, "running": running, "completed": completed, "children": children,
+            "sessions": [entry[0] for entry in roots.values()]}
 
 
 def session_metrics(usage, conversation, selected="", catalog=None, window_mode=""):
@@ -447,8 +567,10 @@ def dashboard_report(usage, filters, snapshot, catalog, fx):
             filters.get("start", ""), filters.get("end", ""), filters.get("conversation", ""),
             True, filters.get("only") is True, catalog, filters.get("hours") or 0,
             filters.get("day") is True, health=True, health_window=filters.get("health_window", "24h"),
+            **report_options(filters, snapshot, usage.app_data),
         )
-        return {"report": report | {"quota": snapshot, "latest_fx": fx}}
+        return {"report": report | {"quota": {k: v for k, v in (snapshot or {}).items() if not k.startswith("_")},
+                                     "latest_fx": fx}}
     except (OSError, sqlite3.Error, TypeError, ValueError) as error:
         return {"error": str(error) if isinstance(error, ValueError) else "暂时无法读取本机记录"}
 
@@ -474,12 +596,13 @@ def poll(guard):
     requests = {}
     file_requests = {}
     reports = {}
-    catalogs = {}
+    catalogs = LaunchModelCatalog()
     quota_cache = {}
     connections = {}
     targets = {}
     def build_report(filters, snapshot=None, catalog=None, fx=None):
-        key = json.dumps(filters, sort_keys=True)
+        key = json.dumps([filters, (snapshot or {}).get("read_at") if filters.get("cycle") or filters.get("quota_view") else None,
+                          catalog if filters.get("comparison_view") else None], sort_keys=True)
         stamp, core = reports.get(key, (0, None))
         fx_ready = history.fx_job is None or history.fx_job[1].done()
         if core is None or time.monotonic() - stamp > 20 or core["fx"]["pending"] and fx_ready:
@@ -490,13 +613,14 @@ def poll(guard):
             reports[key] = (time.monotonic(), core)
         if len(reports) > 40:
             reports.pop(next(iter(reports)))
-        return {"report": dict(core, quota=snapshot, latest_fx=fx)}
+        return {"report": dict(core, quota={k: v for k, v in (snapshot or {}).items() if not k.startswith("_")}, latest_fx=fx)}
     week_job = None
     rate_job = rate_executor.submit(latest_usd_cny)
     rate_due, week_due = 0, 0
     prices_job, prices_due = None, 0
     latest_rate, week_usd = None, None
-    activity, activity_due = None, 0
+    activity, activity_due, titles = None, 0, {}
+    sidebar, sidebar_due, sent_sidebar = None, 0, {}
     had_windows, last_rate_request = False, time.monotonic()
     cached_sessions = {}
     warmed = False
@@ -519,7 +643,8 @@ def poll(guard):
             if detached:
                 continue
             try:
-                targets = desktop_pages()
+                launch = desktop_launch()
+                targets = desktop_pages(launch)
             except (OSError, ValueError, IndexError):
                 targets = {}
                 try:
@@ -556,6 +681,7 @@ def poll(guard):
                 week_job, week_due = None, now + 30
             for key in list(connections.keys() - targets.keys()):
                 connections.pop(key).close()
+                sent_sidebar.pop(key, None)
                 request = requests.pop(key, None)
                 if request:
                     request[2].cancel()
@@ -569,6 +695,10 @@ def poll(guard):
                 activity_due = now + 2
                 try:
                     activity = conversation_activity(usage.app_data)
+                    titles = {entry["id"]: entry["title"] for entry in activity["sessions"]}
+                    if now >= sidebar_due:
+                        sidebar_due = now + 3
+                        sidebar = sidebar_snapshot(usage.app_data, activity)
                 except (OSError, sqlite3.Error):
                     pass
             guard.settimeout(0.05)
@@ -588,19 +718,18 @@ def poll(guard):
                     if not probe:
                         continue
                     port = int(authority.rsplit(":", 1)[-1])
-                    expires, catalog = catalogs.get(port, (0, {}))
-                    if time.monotonic() >= expires:
-                        catalog = model_catalog(port) or catalog
-                        catalogs[port] = (time.monotonic() + (60 if catalog else 10), catalog)
+                    catalog = catalogs.get(launch[1], port)
                     expires, snapshot = quota_cache.get(port, (0, {}))
                     if time.monotonic() >= expires:
-                        snapshot = quota_snapshot(https_port=port)
+                        snapshot = quota_snapshot(https_port=port, sample=True)
                         quota_cache[port] = (time.monotonic() + (60 if snapshot["available"] else 10), snapshot)
                     quotas = quotas_by_model(snapshot["groups"], {item["model"] for item in probe["inputs"]}, catalog)
                     if not warmed:
                         warmed = True
                         warm = dict(start="", end="", conversation=next((item["id"] for item in probe["inputs"]), ""),
-                                    only=False, hours=0, day=False, health_window="24h")
+                                    only=False, hours=0, day=False, health_window="24h", project="", cycle="",
+                                    quota_group="", comparison_view=False, request_view=False, quota_view=False,
+                                    request_model="", request_status="", request_page=0)
                         executor.submit(build_report, warm, snapshot, catalog, latest_rate)
                     sessions = []
                     for item in probe["inputs"]:
@@ -629,18 +758,26 @@ def poll(guard):
                     file_pending = probe.get("fileAction")
                     file_request = file_requests.get(key)
                     if not file_request and isinstance(file_pending, dict) and type(file_pending.get("id")) is int:
-                        file_request = (file_pending["id"], file_executor.submit(file_action, file_pending))
+                        file_request = (file_pending["id"], file_executor.submit(local_action, file_pending, catalog))
                         file_requests[key] = file_request
                     if file_request and file_request[1].done():
                         file_result = {"id": file_request[0], **file_request[1].result()}
-                    payload = json.dumps({"sessions": sessions, "quotas": quotas, "completed": completed,
-                                          "activity": activity, "fileResult": file_result,
-                                          "preview": {"week_usd": week_usd, "rate": latest_rate}})
+                    for session in sessions:
+                        session["title"] = titles.get(session["id"], "")
+                    payload = {"sessions": sessions, "quotas": quotas, "completed": completed,
+                               "activity": {k: v for k, v in activity.items() if k not in {"sessions", "children"}} if activity else None,
+                               "children": {item["id"]: activity["children"].get(item["id"], []) for item in sessions} if activity else {},
+                               "fileResult": file_result, "preview": {"week_usd": week_usd, "rate": latest_rate}}
+                    if key not in sent_sidebar or sent_sidebar[key] != sidebar:
+                        payload["sidebar"] = sidebar
+                    payload = json.dumps(payload)
                     evaluate(ws, renderer_code(authority, f"window.__agyUsageStatus.render({payload});"))
+                    sent_sidebar[key] = sidebar
                     if file_result is not None:
                         file_requests.pop(key)
                     attached = True
                 except CONNECTION_ERRORS:
+                    sent_sidebar.pop(key, None)
                     if key in connections:
                         connections.pop(key).close()
             if week_job is None and now >= week_due:

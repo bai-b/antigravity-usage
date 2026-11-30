@@ -357,11 +357,12 @@ class PriceBook:
         if raw in self.models:
             return raw
         direct = model_id(label.split(" (", 1)[0])
-        if direct in self.models:
+        if direct in self.models and (row.get("recorded_phase") != "implementing" or "worker" in raw
+                                      or label.casefold().endswith(" (orchestrator)")):
             return direct
         routes = current_at(self.routes, row["day"]) or {}
         route = routes.get(title_key(label)) or routes.get(SEED["route_ids"].get(raw))
-        if route and "worker" not in raw:
+        if route and "worker" not in raw and row.get("recorded_phase") != "implementing":
             return route[0]
         for suffix in ("-high", "-medium", "-low", "-xhigh", "-tiered", "-a", "-n", "-p", "-trial"):
             if raw.endswith(suffix) and raw[:-len(suffix)] in self.models:
@@ -369,6 +370,8 @@ class PriceBook:
         return None
 
     def route_phase(self, row):
+        if row.get("recorded_phase"):
+            return row["recorded_phase"]
         raw = row["model"].casefold()
         label = title_key(row.get("label") or "")
         routes = current_at(self.routes, row["day"]) or {}

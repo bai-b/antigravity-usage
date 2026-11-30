@@ -9,11 +9,14 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
-from usage import APP_DATA, ROOT, UUID, Usage, model_catalog, quota_snapshot
+from usage import APP_DATA, ROOT, UUID, Usage, LaunchModelCatalog, quota_snapshot, report_options
+from composer_status import desktop_launch, desktop_pages
+from pricing import refresh_sources
 
 
 ASSETS = {
@@ -34,20 +37,39 @@ class Dashboard(HTTPServer):
         self.last_used = time.monotonic()
         self.quota = None
         self.quota_checked = 0
-        self.catalog = {}
-        self.catalog_checked = float("-inf")
+        self.catalogs = LaunchModelCatalog(app_data)
+        self.catalog_port = None
+        self.prices_due = 0
+        self.prices_job = None
 
     def quotas(self):
         if time.monotonic() - self.quota_checked >= 60 or self.quota is None:
-            self.quota = quota_snapshot(self.app_data)
+            self.quota = quota_snapshot(self.app_data, https_port=self.window_port(), read_scope=True)
             self.quota_checked = time.monotonic()
         return self.quota
 
     def models(self):
-        if time.monotonic() - self.catalog_checked >= 60:
-            self.catalog = model_catalog(app_data=self.app_data) or self.catalog
-            self.catalog_checked = time.monotonic()
-        return self.catalog
+        now = time.monotonic()
+        if now >= self.prices_due and not (self.prices_job and self.prices_job.is_alive()):
+            self.prices_due = now + 300
+            self.prices_job = Thread(target=refresh_sources, args=(self.app_data,), daemon=True)
+            self.prices_job.start()
+        try:
+            launch = desktop_launch()[1] if self.app_data == APP_DATA else None
+        except (OSError, ValueError, IndexError):
+            launch = None
+        if launch != self.catalogs.launch or self.catalog_port is None:
+            self.catalog_port = self.window_port()
+        return self.catalogs.get(launch, self.catalog_port)
+
+    def window_port(self):
+        if self.app_data != APP_DATA:
+            return None
+        try:
+            ports = {int(authority.rsplit(":", 1)[-1]) for _, authority in desktop_pages().values()}
+            return next(iter(ports)) if len(ports) == 1 else None
+        except (OSError, ValueError, IndexError):
+            return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -92,13 +114,15 @@ class Handler(BaseHTTPRequestHandler):
         args = {key: values[-1] for key, values in parse_qs(url.query).items()}
         try:
             hours = args.get("hours", "")
+            quota = self.server.quotas()
             report = self.server.usage.report(
                 args.get("start", ""), args.get("end", ""), args.get("conversation", ""),
                 args.get("fx") == "1", args.get("only") == "1", self.server.models(),
                 int(hours) if hours.isdigit() else 0, args.get("day") == "1", health=True,
                 health_window=args.get("health_window", "24h"),
+                **report_options(args, quota, self.server.app_data),
             )
-            report["quota"] = self.server.quotas()
+            report["quota"] = {key: value for key, value in quota.items() if not key.startswith("_")}
         except (ValueError, OSError) as error:
             self.json({"error": str(error) if isinstance(error, ValueError) else "暂时无法读取本地数据"}, 400)
             return

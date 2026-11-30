@@ -7,7 +7,7 @@
   const drivePath = /^[A-Za-z]:[\\/]/;
   const linkSelector = 'a[href], button[data-file-uri], [role="link"][data-file-uri]';
   const referenceSelector = 'button[data-uri], [role="button"][data-uri]';
-  const scopeSelector = '[data-testid="conversation-view"], [data-testid="overview-panel-host"]';
+  const scopeSelector = '[data-testid="conversation-view"], [data-testid="overview-panel-host"], [data-agy-task-library]';
   let pending;
   let actionId = 0;
   let menuId = 0;
@@ -46,13 +46,14 @@
   }
 
   function request(action, file) {
-    if (pending) return Promise.resolve({error: "请先完成上一个文件操作。"});
+    if (pending) return Promise.resolve({error: "请先完成上一个操作。"});
     return new Promise(resolve => {
       const id = ++actionId;
       pending = {id, resolve};
       state.fileAction = {id, action, ...file};
     });
   }
+  state.sendLocalAction = request;
 
   state.finishFileAction = result => {
     if (result.id !== pending?.id) return;

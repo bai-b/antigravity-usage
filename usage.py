@@ -12,13 +12,16 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+from statistics import median
 from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
 from urllib.error import URLError
+from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from pricing import DEFAULT_BOOK, current_at, load_book, title_key
+from pricing import DEFAULT_BOOK, current_at, load_book, model_id, title_key
+from quota_history import estimate_quota, observed_cycle_start, read_history, record_quota, scope_for
 
 ROOT = Path(__file__).resolve().parent
 APP_DATA = Path.home() / ".gemini" / "antigravity"
@@ -145,14 +148,36 @@ def catalog_limit(entries):
     return None
 
 
+def executor_runs(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executor_metadata'").fetchone():
+        return
+    for (raw,) in db.execute("SELECT data FROM executor_metadata"):
+        try:
+            run = message(raw, (3, 9, 10))
+            planner = nested(nested(run, 10, (1,)), 1, (1, 28, 60))
+            executor = nested(planner, 60, (1,))
+        except ValueError:
+            continue
+        planned, executing = read_number(planner, 1), read_number(executor, 1)
+        if planned and executing and planned != executing:
+            yield run.get(9), read_number(run, 3), model_text(planner.get(28)), planned, executing
+
+
 def generation_details(db):
     result = {}
+    runs = {key: (planned, executing) for key, _, _, planned, executing in executor_runs(db) if key}
     for (raw,) in db.execute("SELECT data FROM gen_metadata"):
         indices = []
         chat_data = None
+        planner_data = None
+        execution = None
         for number, value in wire_fields(raw):
             if number == 1 and isinstance(value, bytes):
                 chat_data = value
+            elif number == 3 and isinstance(value, bytes):
+                planner_data = value
+            elif number == 4 and isinstance(value, bytes):
+                execution = value
             elif number == 2:
                 if isinstance(value, int):
                     indices.append(value)
@@ -163,7 +188,15 @@ def generation_details(db):
                     indices.append(index)
         if not chat_data or not indices:
             continue
-        chat = message(chat_data, (4, 9, 11, 12, 19, 21, 22))
+        chat = message(chat_data, (3, 4, 9, 11, 12, 19, 21, 22))
+        planner = message(planner_data, (1, 60))
+        actual_tag = read_number(chat, 3)
+        executor_tag = read_number(nested(planner, 60, (1,)), 1)
+        planner_tag = read_number(planner, 1)
+        if (not executor_tag or not planner_tag) and execution in runs:
+            planner_tag, executor_tag = runs[execution]
+        phase = ("implementing" if actual_tag == executor_tag else "planning" if actual_tag == planner_tag else ""
+                 ) if actual_tag and executor_tag and executor_tag != planner_tag else ""
         context = nested(nested(chat, 9, (10,)), 10, (1, 3, 4))
         breakdown = []
         for field, raw in wire_fields(context.get(3, b"")):
@@ -183,6 +216,7 @@ def generation_details(db):
             read_number(context, 4),  # ContextWindowMetadata.max_context_tokens for this call.
             seconds(chat, 11),
             breakdown,
+            actual_tag, phase,
         )
         for index in indices:
             result[index] = details
@@ -227,36 +261,55 @@ def call_errors(db, details):
     return errors
 
 
+def checkpoint_indexes(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(steps)")}
+    payload = "step_payload" if "step_payload" in columns else "NULL"
+    compacted = []
+    for index, status, raw in db.execute(
+        f"SELECT idx, status, {payload} FROM steps WHERE step_type=23 AND status IN (3,5) ORDER BY idx"
+    ):
+        try:
+            summary = nested(message(raw, (30,)), 30, (5,))
+        except ValueError:
+            summary = {}
+        # Cleared checkpoints retain their step but may have lost the old summary payload.
+        if status == 5 or bool(summary.get(5)) or "step_payload" not in columns:
+            compacted.append(index)
+    return compacted
+
+
 def conversation_rows(path, *, health=False, context=False):
     with readonly(path) as db:
         db.execute("BEGIN")
         details = generation_details(db)
         rows = []
         snapshots = []
-        compactions = 0
+        checkpoints = set(checkpoint_indexes(db))
         # 15 = planner response, 23 = checkpoint (context compaction), 3 = completed.
         condition = "(status=3 OR step_type=15)" if context else "status=3"
         for index, step_type, status, raw in db.execute(
             f"SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15, 23) AND {condition} ORDER BY idx"
         ):
-            compactions += step_type == 23 and status == 3
-            metadata = message(raw, (1, 9))
+            metadata = message(raw, (1, 8, 9))
             usage = nested(metadata, 9, (1, 2, 3, 4, 5, 7))
             when = seconds(metadata, 1)
             if not when:
                 continue
             tag = read_number(usage, 1)
             uncached, output, written, cached = (read_number(usage, i) or 0 for i in (2, 3, 4, 5))
-            marker, model, label, duration, used, limit, ttft, breakdown = details.get(
-                index, ({}, "", "", None, None, None, None, []))
+            marker, model, label, duration, used, limit, ttft, breakdown, actual_tag, phase = details.get(
+                index, ({}, "", "", None, None, None, None, [], None, ""))
             if marker.get(7) and usage.get(7) and marker[7] != usage[7]:
                 model, label, duration, used, limit = "", "", None, None, None
                 ttft, breakdown = None, []
-            model = model or MODEL_IDS.get(tag, f"model-{tag}" if tag else "unknown")
+                actual_tag, phase = None, ""
+            model_tag = actual_tag or tag
+            model = model or MODEL_IDS.get(model_tag, f"model-{model_tag}" if model_tag else "unknown")
             moment = datetime.fromtimestamp(when, TZ)
             identity = {
                 "time": moment.isoformat(timespec="milliseconds"),
                 "day": moment.date().isoformat(), "step": index, "model": model, "label": label or model,
+                "recorded_phase": ("compaction" if index in checkpoints else "checkpoint") if step_type == 23 else phase,
             }
             if context and step_type == 15 and (status == 3 or used is not None):
                 snapshots.append({**identity, "context": used, "limit": limit, "breakdown": breakdown,
@@ -268,9 +321,10 @@ def conversation_rows(path, *, health=False, context=False):
                 "uncached": uncached, "cached": cached, "written": written, "output": output,
                 "seconds": duration if duration and duration > 0 else None, "context": used,
                 "limit": limit, "ttft": ttft, "breakdown": breakdown, "_message": usage.get(7),
-                "_model_tag": tag,
+                "_model_tag": actual_tag or tag, "_response_model": bool(details.get(index) and model == details[index][1]),
+                "billed_time": datetime.fromtimestamp(seconds(metadata, 8) or when, TZ).isoformat(timespec="milliseconds"),
             })
-        result = (rows, compactions, call_errors(db, details)) if health else (rows, compactions)
+        result = (rows, len(checkpoints), call_errors(db, details)) if health else (rows, len(checkpoints))
         return (*result, snapshots) if context else result
 
 
@@ -453,6 +507,31 @@ def dashboard_model_names(catalog, rows):
     return name_of, order
 
 
+def attribute_missing_models(rows):
+    observed = defaultdict(set)
+    workers = defaultdict(set)
+    for row in rows:
+        if row.get("_response_model") and row.get("_model_tag"):
+            key = row["day"], row["_model_tag"], row.get("recorded_phase")
+            observed[key].add(row["model"])
+            if row["label"].casefold().endswith(" (orchestrator)"):
+                workers[(row["day"], row["_model_tag"], row["model"])].add(row["label"])
+    for row in rows:
+        if not row.get("_model_tag"):
+            continue
+        if not row.get("_response_model"):
+            key = row["day"], row["_model_tag"], row.get("recorded_phase")
+            matches = observed[key]
+            if len(matches) == 1:
+                row["model"] = next(iter(matches))
+                if row["label"].startswith("model-") or row["label"] == "unknown":
+                    row["label"] = row["model"]
+        if row.get("recorded_phase") == "implementing" and "worker" in row["model"].casefold():
+            labels = workers[(row["day"], row["_model_tag"], row["model"])]
+            if len(labels) == 1:
+                row["label"] = next(iter(labels))
+
+
 def call_health(rows, errors, buckets, hourly, included, name_of, order):
     by_model = defaultdict(dict)
     identities = defaultdict(set)
@@ -499,13 +578,14 @@ def call_health(rows, errors, buckets, hourly, included, name_of, order):
     return {"buckets": columns, "models": models}
 
 
-def usage_heatmap(by_model, models, buckets, hourly):
+def usage_heatmap(by_model, models, buckets, hourly, *, billed=False):
     cards = []
     for model in models:
         label = model["model"]
         groups = defaultdict(list)
         for row in by_model[label]:
-            groups[heatmap_key(row, hourly)].append(row)
+            key = row.get("billed_time", row["time"])[:10] if billed else heatmap_key(row, hourly)
+            groups[key].append(row)
         cells = {}
         for stamp, rows in groups.items():
             dollars = [row["usd"] for row in rows if row["usd"] is not None]
@@ -521,6 +601,174 @@ def usage_heatmap(by_model, models, buckets, hourly):
     observed = {stamp for card in cards for stamp in card["cells"]}
     return {"buckets": sorted(set(buckets) | observed), "models": cards,
             "granularity": "hour" if hourly else "day"}
+
+
+def conversation_projects(app_data):
+    try:
+        with readonly(app_data / "conversation_summaries.db") as db:
+            records = db.execute("SELECT conversation_id, project_id, workspace_uris FROM conversation_summaries").fetchall()
+            try:
+                names = dict(db.execute("SELECT conversation_id, project FROM conversations_fts WHERE project <> ''"))
+            except sqlite3.Error:
+                names = {}
+    except (OSError, sqlite3.Error):
+        return {}, {}
+    by_session, projects = {}, {}
+    for session, project, workspaces in records:
+        key = project or "unassigned"
+        by_session[session] = key
+        if session in names or key not in projects:
+            uri = re.search(r"file://[^\s\"\],]+", workspaces or "")
+            fallback = unquote(urlsplit(uri[0]).path).rstrip("/").rsplit("/", 1)[-1] if uri else ""
+            projects[key] = (names.get(session) or fallback or key[:8]) if project else "未归属项目"
+    return by_session, projects
+
+
+def quota_period(snapshot, group_name, window, app_data=APP_DATA):
+    group = next((item for item in (snapshot or {}).get("groups", []) if item["name"] == group_name), None)
+    bucket = next((item for item in group["buckets"] if item["window"] == window), None) if group else None
+    try:
+        end = datetime.fromisoformat(bucket["reset"]).astimezone(TZ)
+    except (KeyError, TypeError, ValueError):
+        return None
+    start = end - (timedelta(hours=5) if window == "5h" else timedelta(days=7))
+    if not start <= datetime.now(TZ) < end:
+        return None
+    try:
+        observed = observed_cycle_start(app_data / "plugin_data" / "agy-usage" / "quota-samples.json",
+                                       (snapshot or {}).get("_sample_scope"), bucket.get("id"), bucket["reset"], start)
+    except (TypeError, ValueError):
+        observed = None
+    if observed is not None:
+        start = observed.astimezone(TZ)
+    remaining = bucket["remaining"]
+    return {"start": start.isoformat(timespec="milliseconds"), "end": end.isoformat(timespec="milliseconds"),
+            "group": group_name, "window": window, "remaining": remaining, "used": 1 - remaining if remaining is not None else None,
+            "bucket": bucket.get("id"), "reset": bucket["reset"],
+            "boundary": "observed-reset" if observed else "reset-minus-duration"}
+
+
+def gemini_comparison(catalog, rows, prices, day):
+    routes = current_at(prices.routes, day) or {}
+    options = {}
+    for key, entry in (catalog or {}).items():
+        if not entry.get("selectable"):
+            continue
+        label = entry["label"]
+        group = entry.get("group", {})
+        route = routes.get(title_key(label))
+        if not (re.search(r"\bgemini\b", label, re.I) or key.startswith("gemini-")
+                or route and any(name.startswith("gemini-") for name in route)):
+            continue
+        composite = bool(route or "orchestrator" in (key + " " + label).lower())
+        ids = route if composite else [next((name for name in
+            (key, group.get("id"), model_id(group.get("label") or label)) if name in prices.models), None)]
+        phases = [{"model": name, "rates": current_at(prices.models.get(name, {}), day) or None}
+                  for name in ids or []]
+        options[key] = {"label": label, "effort": entry.get("effort", ""), "limit": entry.get("limit"),
+                        "composite": composite, "phases": phases}
+
+    samples = defaultdict(list)
+    for row in rows:
+        if row["model"] in options and row.get("recorded_phase") not in ("compaction", "checkpoint"):
+            samples[row["model"]].append(row)
+    for key, item in options.items():
+        group = samples[key]
+        timed = [r for r in group if r.get("seconds") and r["output"] > 0]
+        ttft = [r["ttft"] for r in group if r.get("ttft") is not None and r["ttft"] > 0]
+        item.update(calls=len(group), timed=len(timed), ttft_n=len(ttft),
+                    speed=sum(r["output"] for r in timed) / sum(r["seconds"] for r in timed) if timed else None,
+                    ttft=median(ttft) if ttft else None)
+    return list(options.values())
+
+
+def report_options(filters, snapshot, app_data=APP_DATA):
+    window = filters.get("cycle", "")
+    period = quota_period(snapshot, filters.get("quota_group", ""), window, app_data) if window in ("5h", "weekly") else None
+    if window and period is None:
+        raise ValueError("当前额度组尚无有效的重置时间，请切换日期范围")
+    return {"project": filters.get("project", ""), "period": period, "quota": snapshot,
+            "comparison_view": filters.get("comparison_view") in (True, "1"),
+            "request_view": filters.get("request_view") in (True, "1"),
+            "request_model": filters.get("request_model", ""), "request_status": filters.get("request_status", ""),
+            "request_page": int(filters.get("request_page") or 0),
+            "quota_view": filters.get("quota_view") in (True, "1")}
+
+
+def quota_dashboard(rows, snapshot, catalog, app_data):
+    groups = (snapshot or {}).get("groups", [])
+    matches = quotas_by_model(groups, {row["label"] for row in rows}, catalog)
+    by_pool = defaultdict(list)
+    for row in rows:
+        if match := matches.get(row["label"]):
+            by_pool[match["group"]].append(row)
+    result = {}
+    for group in groups:
+        name = group["name"]
+        for bucket in group["buckets"]:
+            period = quota_period(snapshot, name, bucket["window"], app_data)
+            if period is None:
+                continue
+            matching = [row for row in by_pool[name] if period["start"] <= row.get("billed_time", row["time"]) < period["end"]]
+            detail = aggregate(matching)
+            try:
+                calibrated = estimate_quota(app_data / "plugin_data" / "agy-usage" / "quota-samples.json",
+                                            snapshot.get("_sample_scope"), period, matching)
+            except (TypeError, KeyError, ValueError):
+                calibrated = None
+            result.setdefault(name, {})[bucket["window"]] = {"start": period["start"], "boundary": period["boundary"],
+                "total": detail["total"], "calls": detail["calls"], "usd": detail["usd"], "calibration": calibrated}
+    return result
+
+
+def request_diagnostics(rows, errors, prices, app_data, names, titles, model, status, page):
+    records, previous, checkpoints = [], {}, {}
+    by_step = {(item["id"], step): index for index, item in enumerate(errors) for step in item["_steps"]}
+    by_message = {item["_message"]: index for index, item in enumerate(errors) if item["_message"]}
+    matched_errors = set()
+    for row in rows:
+        model_name = names(row)
+        phase = prices.route_phase(row)
+        key = row["id"], row["model"], phase
+        prior = previous.get(key)
+        error = by_message.get(row.get("_health_message"), by_step.get((row["id"], row["step"])))
+        kind = "error" if error is not None else "success"
+        if error is None:
+            previous[key] = row
+        else:
+            matched_errors.add(error)
+            previous.pop(key, None)
+        current = row["cached"] + row["uncached"] + row["written"]
+        if kind == "success" and prior and prior["cached"] >= 4000:
+            total = prior["cached"] + prior["uncached"] + prior["written"]
+            gap = datetime.fromisoformat(row["time"]) - datetime.fromisoformat(prior["time"])
+            if (0 <= gap.total_seconds() <= 180 and current >= max(4000, total * .6)
+                    and prior["cached"] / total >= .5 and row["cached"] / current < .2
+                    and row["cached"] < prior["cached"] * .5):
+                if row["id"] not in checkpoints:
+                    try:
+                        with readonly(app_data / "conversations" / (row["id"] + ".db")) as db:
+                            checkpoints[row["id"]] = checkpoint_indexes(db)
+                    except (OSError, sqlite3.Error):
+                        checkpoints[row["id"]] = None
+                steps = checkpoints[row["id"]]
+                if steps is not None and bisect_right(steps, prior["step"]) == bisect_right(steps, row["step"]):
+                    kind = "cache"
+        if (not model or model == model_name) and (not status or status == kind):
+            record = {k: row[k] for k in ("id", "time", "label", "uncached", "cached", "written", "output", "seconds", "ttft", "usd")}
+            records.append(record | {"phase": phase, "status": kind, "model": model_name,
+                                     "recorded_model": row["model"],
+                                     "billing_model": prices.model(row) if row["usd"] is not None else None})
+    if not status or status == "error":
+        records.extend({"id": item["id"], "time": item["time"], "label": item.get("label") or "未归属错误",
+                        "status": "error"} for index, item in enumerate(errors)
+                       if index not in matched_errors and (not model or names(item) == model))
+    records.sort(key=lambda row: row["time"], reverse=True)
+    offset = min(max(0, page) * 60, max(0, (len(records) - 1) // 60 * 60))
+    result = records[offset:offset + 60]
+    for row in result:
+        row["session_title"] = titles.get(row["id"]) or row["id"][:8]
+    return {"rows": result, "total": len(records), "page": offset // 60, "page_size": 60}
 
 
 def encode_history_bytes(value):
@@ -541,7 +789,7 @@ class Usage:
         self.errors = {}
         self.contexts = {}
         # Increment the cache filename when the persisted row or fingerprint format changes.
-        self.history_file = app_data / "agy_usage_history_v1.json.gz" if persist_history else None
+        self.history_file = app_data / "agy_usage_history_v3.json.gz" if persist_history else None
         self.history_loaded = False
         self.history_dirty = False
         self.history_write_due = 0
@@ -643,8 +891,6 @@ class Usage:
                 row["id"] = path.stem
                 if health:
                     row["_health_message"] = marker
-                else:
-                    row.pop("_model_tag", None)
                 rows.append(row)
             if health:
                 for error in self.errors.get(path, ()):
@@ -667,6 +913,11 @@ class Usage:
                 self.history_write_due = time.monotonic() + 60
                 self.save_history()
         rows.sort(key=lambda row: (row["time"], row["step"]))
+        attribute_missing_models(rows)
+        if not health:
+            for row in rows:
+                row.pop("_model_tag", None)
+                row.pop("_response_model", None)
         result = rows, titles, len(paths), problems
         return (*result, errors) if health else result
 
@@ -703,7 +954,9 @@ class Usage:
         self.fx_rates, self.fx_fallback = (rates, False) if rates else (cached_fx_history(bounds), True)
 
     def report(self, start="", end="", conversation="", convert=False, only=False, catalog=None,
-               hours=0, day=False, *, health=False, health_window=""):
+               hours=0, day=False, *, health=False, health_window="", project="", period=None, quota=None,
+               request_view=False, request_model="", request_status="", request_page=0, quota_view=False,
+               comparison_view=False):
         start = date.fromisoformat(start).isoformat() if start else ""
         end = date.fromisoformat(end).isoformat() if end else ""
         if start and end and start > end:
@@ -721,6 +974,9 @@ class Usage:
             cutoff = ((moment_now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
                       if hours else "")
         rows, titles, scanned, problems, *error_data = self.scan(health=health)
+        by_project_id, project_names = conversation_projects(self.app_data)
+        if period:
+            start, end = period["start"][:10], min(period["end"][:10], moment_now.date().isoformat())
         first, last = (rows[0]["day"], rows[-1]["day"]) if rows else ("", "")
         if convert and first:
             self.load_rates(first, last)
@@ -729,10 +985,26 @@ class Usage:
         hourly = defaultdict(list)
         calendar = defaultdict(list)
         filtered = []
-        selected = conversation or (rows[-1]["id"] if rows else "")
+        project_rows = defaultdict(list)
+        cycle_rows = []
+        def matches_project(row):
+            return not project or by_project_id.get(row["id"], "unassigned") == project
+
+        selected = conversation or next((row["id"] for row in reversed(rows) if matches_project(row)), "")
+        pool_map = quotas_by_model((quota or {}).get("groups", []),
+                                   {row["label"] for row in rows}, catalog) if period else {}
+
+        def in_cycle(row):
+            return (period["start"] <= row.get("billed_time", row["time"]) < period["end"]
+                    and pool_map.get(row.get("label"), {}).get("group") == period["group"])
+
         def included(row):
+            if only and row["id"] != selected:
+                return False
+            if period:
+                return in_cycle(row)
             return not ((start and row["day"] < start) or (end and row["day"] > end)
-                        or (cutoff and row["time"][:19] < cutoff) or (only and row["id"] != selected))
+                        or (cutoff and row["time"][:19] < cutoff))
 
         if health:
             name_of, model_order = dashboard_model_names(catalog, rows)
@@ -750,10 +1022,15 @@ class Usage:
                        fx_date=fx_day, fx_rate=rate)
             by_session[row["id"]].append(row)
             calendar[row["day"]].append(row)
+            if period and in_cycle(row):
+                cycle_rows.append(row)
             if not included(row):
                 continue
+            project_rows[by_project_id.get(row["id"], "unassigned")].append(row)
+            if not matches_project(row):
+                continue
             filtered.append(row)
-            daily[row["day"]].append(row)
+            daily[row.get("billed_time", row["time"])[:10] if period else row["day"]].append(row)
             hourly[row["time"][:13].replace("T", " ") + ":00"].append(row)
             by_model[name_of(row) if health else row["model"]].append(row)
         daily_filled = []
@@ -767,6 +1044,7 @@ class Usage:
             summary = aggregate(group)
             sessions.append({
                 "id": key, "title": titles.get(key) or key[:8], "updated": group[-1]["time"],
+                "project": by_project_id.get(key, "unassigned"),
                 "calls": len(group), "compactions": self.compactions.get(key, 0),
                 "total": summary["total"], "usd": summary["usd"],
                 "cny": summary["cny"], "unpriced": summary["unpriced"],
@@ -780,6 +1058,7 @@ class Usage:
             matches = catalog_selection(models, row["model"]) or catalog_selection(models, row["label"])
             latest = {**row, "model_limit": catalog_limit(matches)}
             latest.pop("_savings")
+            latest.pop("_response_model", None)
         hourly_rows = []
         if hours:
             now = moment_now.replace(minute=0, second=0, microsecond=0)
@@ -797,7 +1076,8 @@ class Usage:
                 low, high, buckets = health_period(moment_now, health_window)
 
                 def in_health_window(row):
-                    return low[:19] <= row["time"][:19] <= high[:19] and (not only or row["id"] == selected)
+                    return (low[:19] <= row["time"][:19] <= high[:19] and matches_project(row)
+                            and (not only or row["id"] == selected))
 
                 health_data = call_health(
                     [row for row in rows if in_health_window(row)], error_data[0], buckets, health_window == "24h",
@@ -806,7 +1086,7 @@ class Usage:
                 health_data.update(window=health_window, buckets=buckets)
             elif health_window == "all":
                 def in_health_session(row):
-                    return not only or row["id"] == selected
+                    return matches_project(row) and (not only or row["id"] == selected)
 
                 health_data = call_health(
                     [row for row in rows if in_health_session(row)], error_data[0], [], False,
@@ -818,7 +1098,8 @@ class Usage:
                 health_data["window"] = health_window
             else:
                 buckets = [row["day"] for row in hourly_rows] if hours else [stamp for stamp, _ in daily_filled]
-                health_data = call_health(filtered, error_data[0], buckets, bool(hours), included, name_of, model_order)
+                health_data = call_health(filtered, error_data[0], buckets, bool(hours),
+                                          lambda row: included(row) and matches_project(row), name_of, model_order)
             model_rows = [
                 {"model": label, "ids": sorted({row["model"] for row in group}),
                  "billing_models": sorted({prices.model(row) for row in group if row["usd"] is not None}),
@@ -827,10 +1108,7 @@ class Usage:
             ]
             model_rows.sort(key=lambda item: (model_order.get(item["model"], len(model_order)), -item["total"]))
             usage_buckets = [row["day"] for row in hourly_rows] if hours else [stamp for stamp, _ in daily_filled]
-            usage_data = usage_heatmap(by_model, model_rows, usage_buckets, bool(hours))
-            for row in rows:
-                row.pop("_health_message", None)
-                row.pop("_model_tag", None)
+            usage_data = usage_heatmap(by_model, model_rows, usage_buckets, bool(hours), billed=bool(period))
             if latest is not None:
                 latest.pop("_health_message", None)
                 latest.pop("_model_tag", None)
@@ -839,15 +1117,30 @@ class Usage:
                 [{"model": key, **aggregate(group)} for key, group in by_model.items()],
                 key=lambda item: item["total"], reverse=True,
             )
+        requests = request_diagnostics(filtered, [item for item in (error_data[0] if health else [])
+                                                  if included(item) and matches_project(item)],
+                                       prices, self.app_data, name_of if health else lambda row: row["label"],
+                                       titles, request_model, request_status, request_page) if request_view else None
+        projects = [{"id": key, "name": project_names.get(key, "未归属项目"),
+                     **aggregate(project_rows.get(key, []))} for key in project_names.keys() | project_rows.keys()]
+        projects.sort(key=lambda entry: (-entry["total"], entry["name"], entry["id"]))
+        if period:
+            try:
+                period["calibration"] = estimate_quota(self.app_data / "plugin_data" / "agy-usage" / "quota-samples.json",
+                                                        (quota or {}).get("_sample_scope"), period, cycle_rows)
+            except (TypeError, KeyError, ValueError):
+                period["calibration"] = None
         return {
             "timezone": "UTC+08:00", "range": [first, last], "scanned": scanned, "unreadable": problems,
             "granularity": "hour" if hours else "day", "hours": hours, "day_mode": bool(day),
             "hourly": hourly_rows,
             "calendar": [{"day": day, **aggregate(group)} for day, group in calendar.items()],
-            "sessions": sessions, "selected": selected, "all": aggregate(filtered),
+            "sessions": sessions, "selected": selected, "all": aggregate(filtered), "project": project,
+            "projects": projects, "period": period, "requests": requests,
+            "quota_detail": quota_dashboard(rows, quota, catalog, self.app_data) if quota_view else None,
             "session": {**aggregate(session_rows), "compactions": self.compactions.get(selected, 0)},
             "latest": latest,
-            "recent": [{**{key: value for key, value in row.items() if key != "_savings"},
+            "recent": [{**{key: value for key, value in row.items() if not key.startswith("_")},
                         "billing_model": prices.model(row) if row["usd"] is not None else None}
                        for row in reversed(session_rows[-20:])],
             "days": [{"day": stamp, **aggregate(group),
@@ -855,6 +1148,8 @@ class Usage:
                       "fx_rate": group[0]["fx_rate"] if group else None}
                      for stamp, group in daily_filled],
             "models": model_rows,
+            "gemini_comparison": gemini_comparison(catalog, filtered, prices, moment_now.date().isoformat())
+            if comparison_view else None,
             "price_sources": prices.status,
             "fx": {"enabled": convert, "available": bool(fx_days), "fallback": self.fx_fallback,
                    "pending": convert and self.fx_job is not None,
@@ -862,13 +1157,19 @@ class Usage:
         } | ({"health": health_data, "usage_heatmap": usage_data} if health else {})
 
 
-def desktop_services(app_data):
-    candidates = sorted((app_data / "daemon").glob("hub_*.json"),
-                        key=lambda path: path.stat().st_mtime_ns if path.exists() else 0, reverse=True)
-    for path in candidates[:6]:
+def desktop_services(app_data, *, https_port=None):
+    candidates = []
+    for path in (app_data / "daemon").glob("hub_*.json"):
+        try:
+            candidates.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    # Other workspaces can write newer service files while this window stays open.
+    for _, path in (candidates if https_port is not None else candidates[:6]):
         try:
             info = json.loads(path.read_bytes())
-            if isinstance(info, dict):
+            if isinstance(info, dict) and (https_port is None or info.get("httpsPort") == https_port):
                 yield info
         except (OSError, ValueError):
             continue
@@ -891,15 +1192,56 @@ def desktop_read(info, method):
     return desktop_request(info, method)
 
 
+class LaunchModelCatalog:
+    """Share each desktop service's startup snapshot with standalone dashboard processes."""
+
+    def __init__(self, app_data=APP_DATA):
+        self.app_data = app_data
+        self.launch = None
+        self.entries = {}
+
+    def get(self, launch, port):
+        if self.launch != launch:
+            self.entries.clear()
+            self.launch = launch
+        retry_at, catalog = self.entries.get(port, (0, {}))
+        if catalog or time.monotonic() < retry_at:
+            return catalog
+        if launch:
+            try:
+                catalog = self.shared(launch, port)
+            except (OSError, sqlite3.Error):
+                catalog = model_catalog(port, self.app_data)
+        else:
+            catalog = model_catalog(port, self.app_data)
+        self.entries[port] = (time.monotonic() + 10, catalog)
+        return catalog
+
+    def shared(self, launch, port):
+        path = self.app_data / "agy_usage_model_catalog.sqlite"
+        launch = sha256(launch.encode()).hexdigest()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS snapshots (port INTEGER PRIMARY KEY, launch TEXT, catalog TEXT)")
+            db.execute("DELETE FROM snapshots WHERE launch <> ?", (launch,))
+            scope = port or 0
+            row = db.execute("SELECT catalog FROM snapshots WHERE port = ?", (scope,)).fetchone()
+            if row:
+                return json.loads(row[0])
+            catalog = model_catalog(port, self.app_data)
+            if catalog:
+                db.execute("INSERT INTO snapshots VALUES (?, ?, ?)", (scope, launch, json.dumps(catalog)))
+            return catalog
+
+
 def model_catalog(https_port=None, app_data=APP_DATA):
-    for info in desktop_services(app_data):
-        if https_port is not None and info.get("httpsPort") != https_port:
-            continue
+    for info in desktop_services(app_data, https_port=https_port):
         try:
             response = desktop_read(info, "GetAvailableModels").get("response", {})
             models = response.get("models", {})
             if models:
                 groups = {}
+                efforts = {}
                 for group_id, group in response.get("groupedModels", {}).items():
                     name = group.get("displayName")
                     if not name:
@@ -907,13 +1249,18 @@ def model_catalog(https_port=None, app_data=APP_DATA):
                     for level in group.get("supportedThinkingLevels", []):
                         key = group_id + "-" + level["thinkingSuffix"]
                         groups[key] = {"id": group_id, "label": name}
+                        efforts[key] = level["thinkingSuffix"]
                 sorts = response.get("agentModelSorts") or []
                 recommended = [key for group in sorts[0].get("groups", []) for key in group.get("modelIds", [])] if sorts else []
+                selectable = {key for section in sorts for group in section.get("groups", [])
+                              for key in group.get("modelIds", [])}
                 catalog = {}
                 for key in dict.fromkeys([*recommended, *models]):
                     model = models.get(key)
                     if isinstance(model, dict):
                         catalog[key] = {"label": model.get("displayName") or key, "limit": model.get("maxTokens")}
+                        catalog[key]["selectable"] = key in selectable if selectable else bool(model.get("displayName"))
+                        catalog[key]["effort"] = efforts.get(key, "")
                         if key in groups:
                             catalog[key]["group"] = groups[key]
                 names = {key: entry["label"] for key, entry in catalog.items()}
@@ -945,7 +1292,7 @@ def parse_quota_groups(summary):
             if window not in ("5h", "weekly") or bucket.get("disabled"):
                 continue
             remaining = bucket.get("remainingFraction")
-            windows[window] = {"window": window, "remaining": remaining if (
+            windows[window] = {"window": window, "id": bucket.get("bucketId"), "remaining": remaining if (
                 type(remaining) in (int, float) and 0 <= remaining <= 1
             ) else None, "reset": bucket.get("resetTime")}
         if windows:
@@ -968,16 +1315,24 @@ def quotas_by_model(groups, labels, catalog=None):
     return result
 
 
-def quota_snapshot(app_data=APP_DATA, https_port=None):
-    for info in desktop_services(app_data):
-        if https_port is not None and info.get("httpsPort") != https_port:
-            continue
+def quota_snapshot(app_data=APP_DATA, https_port=None, *, sample=False, read_scope=False):
+    for info in desktop_services(app_data, https_port=https_port):
         try:
             summary = desktop_read(info, "RetrieveUserQuotaSummary").get("response")
             if not isinstance(summary, dict):
                 continue
-            return {"available": True, "read_at": datetime.now(TZ).isoformat(timespec="seconds"),
-                    "groups": parse_quota_groups(summary)}
+            snapshot = {"available": True, "read_at": datetime.now(TZ).isoformat(timespec="seconds"),
+                        "groups": parse_quota_groups(summary)}
+            if (sample or read_scope) and snapshot["groups"]:
+                try:
+                    status = desktop_read(info, "GetUserStatus").get("userStatus", {})
+                    identity = status.get("email") or ""
+                    path = app_data / "plugin_data" / "agy-usage" / "quota-samples.json"
+                    if identity:
+                        snapshot["_sample_scope"] = record_quota(path, snapshot, identity) if sample else scope_for(read_history(path), identity)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+            return snapshot
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     return {"available": False, "groups": []}

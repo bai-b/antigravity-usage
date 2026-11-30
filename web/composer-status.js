@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 59) return;
+  if (window[key]?.version === 65) return;
   window[key]?.remove();
-  const state = window[key] = { version: 59, request: null };
+  const state = window[key] = { version: 65, request: null };
   const dashboardCache = new Map();
   const bars = new Map();
   const launchers = new Map();
@@ -116,6 +116,67 @@
     [data-agy-usage-popup] dd {margin:0;text-align:right;max-width:170px;overflow-wrap:anywhere}
     [data-agy-usage-popup] progress {display:block;width:100%;height:5px;margin:10px 0;accent-color:var(--agy-meter,var(--agy-usage-accent))}
     [data-agy-usage-popup] small {display:block;color:var(--agy-usage-dim);margin-top:10px;font:inherit;font-size:11px}
+    [data-agy-usage-popup] details {margin-top:8px}
+    [data-agy-usage-popup] summary {cursor:pointer;color:var(--agy-usage-ink)}
+    [data-agy-usage-popup] ol {padding-inline-start:20px;max-height:170px;overflow:auto;margin:6px 0}
+    [data-agy-usage-popup] li[data-done] {color:var(--agy-usage-dim)}
+    [data-agy-usage-sidebar] {margin-inline:8px;flex:none;font:inherit;
+      --agy-side-muted:var(--muted-foreground,var(--agy-usage-dim));
+      --agy-side-hover:var(--sidebar-muted,var(--agy-usage-hover));
+      --agy-side-title:color-mix(in srgb,var(--foreground,var(--agy-usage-ink)) 78%,var(--sidebar,var(--agy-usage-panel)))}
+    [data-agy-usage-sidebar] [hidden] {display:none !important}
+    [data-agy-usage-sidebar][data-in-scroll] + :has([data-testid="conversation-list-sidebar"]) {min-block-size:min(16rem,50dvh)}
+    [data-agy-usage-sidebar] section + section {margin-block-start:4px}
+    [data-agy-usage-sidebar] .agy-side-heading {display:flex;align-items:center;gap:4px;padding-inline-end:4px}
+    [data-agy-usage-sidebar] button {font:inherit;border-radius:6px;color:var(--agy-side-muted);cursor:pointer}
+    [data-agy-usage-sidebar] :is(button,a,select):focus-visible {outline:2px solid var(--agy-usage-accent);outline-offset:-2px}
+    [data-agy-usage-sidebar] .agy-side-toggle {display:flex;align-items:center;gap:8px;flex:1;min-inline-size:0;
+      min-block-size:28px;padding:4px 8px;text-align:start;font-size:12px}
+    [data-agy-usage-sidebar] .agy-side-toggle::after {content:"";inline-size:5px;block-size:5px;border:solid currentColor;
+      border-width:1px 1px 0 0;transform:rotate(45deg);margin-inline:1px;flex:none}
+    [data-agy-usage-sidebar] .agy-side-toggle[aria-expanded="true"]::after {transform:rotate(135deg)}
+    [data-agy-usage-sidebar] .agy-side-count {font-size:11px;font-variant-numeric:tabular-nums}
+    [data-agy-usage-sidebar] .agy-side-count:empty {display:none}
+    [data-agy-usage-sidebar] :is(.agy-side-options,.agy-side-pin) {display:grid;place-items:center;inline-size:26px;block-size:26px;
+      flex:none;font-size:16px;line-height:1}
+    [data-agy-usage-sidebar] .agy-side-options:has(+ :popover-open) {background:var(--agy-side-hover)}
+    [data-agy-usage-sidebar] .agy-side-body {display:grid;gap:2px;padding-block:2px}
+    [data-agy-usage-sidebar] .agy-side-row {position:relative;display:flex;align-items:center;gap:6px;padding-inline:30px 6px;
+      min-block-size:32px;border-radius:8px;color:var(--agy-side-title)}
+    [data-agy-usage-sidebar] :is(button,.agy-side-row):hover {background:var(--agy-side-hover)}
+    [data-agy-usage-sidebar] .agy-side-row:has([aria-current]) {background:var(--secondary,var(--agy-side-hover));color:var(--foreground)}
+    [data-agy-usage-sidebar] .agy-side-row a {min-width:0;flex:1;align-self:stretch;align-content:center;
+      overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit;text-decoration:none}
+    [data-agy-usage-sidebar] .agy-side-row a::before {content:"";position:absolute;inset:0;border-radius:inherit}
+    [data-agy-usage-sidebar] .agy-side-row a:focus-visible {outline:none}
+    [data-agy-usage-sidebar] .agy-side-row a:focus-visible::before {outline:2px solid var(--agy-usage-accent);outline-offset:-2px}
+    [data-agy-usage-sidebar] .agy-side-row small {white-space:nowrap;color:var(--agy-side-muted);font-size:11px}
+    [data-agy-usage-sidebar] .agy-side-row [data-tone="waiting"] {padding:1px 6px;border-radius:4px;
+      color:var(--agy-usage-warn);background:var(--agy-usage-warn-soft)}
+    [data-agy-usage-sidebar] .agy-side-running {display:grid;grid-template-columns:repeat(2,4px);gap:2px;margin-inline:4px;
+      color:var(--agy-side-muted);pointer-events:none}
+    [data-agy-usage-sidebar] .agy-side-running > i {width:4px;height:4px;border-radius:50%;background:currentColor}
+    [data-agy-usage-sidebar] .agy-side-running > i:nth-child(n+2) {opacity:.48}
+    [data-agy-usage-sidebar] .agy-side-unread {width:6px;height:6px;border-radius:50%;margin-inline:6px;background:var(--agy-usage-accent);pointer-events:none}
+    [data-agy-usage-sidebar] .agy-side-empty {padding:4px 8px 4px 30px;color:var(--agy-side-muted);font-size:12px}
+    [data-agy-usage-sidebar] .agy-side-settings {width:min(216px,calc(100vw - 16px));padding:12px;
+      border:1px solid var(--border,var(--agy-usage-line));border-radius:8px;background:var(--background,var(--agy-usage-panel));
+      color:var(--foreground,var(--agy-usage-ink));box-shadow:0 4px 16px #0002;font-size:12px}
+    [data-agy-usage-sidebar] .agy-side-settings:popover-open {display:grid;gap:10px}
+    @supports (position-area:block-end span-inline-start) {
+      [data-agy-usage-sidebar] .agy-side-settings {inset:auto;margin:4px 0;position-area:block-end span-inline-start;
+        position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline}
+    }
+    [data-agy-usage-sidebar] .agy-side-settings label {display:grid;gap:4px;color:var(--agy-side-muted)}
+    [data-agy-usage-sidebar] .agy-side-settings select {width:100%;min-width:0;height:30px;padding-inline:6px;
+      background:var(--sidebar,var(--agy-usage-panel));color:var(--foreground);border:1px solid var(--border,var(--agy-usage-line));
+      border-radius:6px;font:inherit}
+    [data-agy-usage-sidebar] .agy-side-settings button {justify-self:start;min-block-size:26px;padding-inline:6px}
+    [data-agy-usage-sidebar] .agy-side-pin {position:relative;opacity:0;pointer-events:none}
+    [data-agy-usage-sidebar] .agy-side-row:is(:hover,:focus-within) .agy-side-pin {opacity:1}
+    [data-agy-usage-sidebar] .agy-side-row:is(:hover,:focus-within) .agy-side-pin,
+    [data-agy-usage-sidebar] .agy-side-pin:focus-visible {pointer-events:auto}
+    @media (hover:none) {[data-agy-usage-sidebar] .agy-side-pin {opacity:1;pointer-events:auto}}
     [data-agy-usage-preview] {width:292px;padding:12px}
     [data-agy-usage-preview] header {padding:0 0 8px;margin:0 0 8px;font-size:13px}
     [data-agy-usage-preview] dl {margin:0;gap:8px 12px;align-items:center}
@@ -128,7 +189,7 @@
     .agy-usage-header-pill.agy-usage-running[data-attention] {background:var(--agy-usage-warn-soft);color:var(--agy-usage-warn)}
     [data-agy-usage-running-list] {width:320px;padding:10px;max-height:min(420px,calc(100vh - 24px));overflow:auto;overscroll-behavior:contain}
     [data-agy-usage-running-list] header {padding:2px 6px 8px;margin-bottom:4px}
-    [data-agy-usage-running-list] section:not([hidden]) + section:not([hidden]) {border-block-start:1px solid var(--agy-usage-line);margin-block-start:6px;padding-block-start:6px}
+    [data-agy-usage-running-list] section:not([hidden]) ~ section:not([hidden]) {border-block-start:1px solid var(--agy-usage-line);margin-block-start:6px;padding-block-start:6px}
     [data-agy-usage-running-list] h3 {margin:0;padding:4px 6px;color:var(--agy-usage-dim);font:inherit;font-weight:600}
     [data-agy-usage-running-list] ul {list-style:none;margin:0;padding:0}
     [data-agy-usage-running-list] a {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;padding:5px 6px;border-radius:var(--agy-usage-radius-sm);text-decoration:none;color:inherit}
@@ -216,6 +277,7 @@
         const dd=document.createElement("dd");dd.textContent=reading;
         list.append(dt,dd);
       });
+      const expanded = popup.querySelector("details")?.open;
       popup.replaceChildren(header);
       if (content.progress != null) {
         const meter=document.createElement("progress");meter.max=100;
@@ -225,6 +287,21 @@
         popup.append(meter);
       }
       popup.append(list);
+      if (content.items?.length) {
+        const disclosure = document.createElement("details");
+        disclosure.open = expanded ?? Boolean(content.items.some(item => item.state === "in_progress"));
+        const label = document.createElement("summary");
+        label.textContent = "阶段清单";
+        const items = document.createElement("ol");
+        for (const step of content.items) {
+          const item = document.createElement("li");
+          item.toggleAttribute("data-done", step.state === "done");
+          item.textContent = ({done:"已完成 · ", in_progress:"进行中 · ", pending:"待开始 · "}[step.state] || "") + step.title;
+          items.append(item);
+        }
+        disclosure.append(label, items);
+        popup.append(disclosure);
+      }
       if(content.note){const note=document.createElement("small");note.textContent=content.note;popup.append(note);}
       position();
     };
@@ -288,6 +365,7 @@
       button.addEventListener("blur",()=>{if(active===button)closeSoon();});
       button.addEventListener("click",event=>{
         event.stopPropagation();
+        if (index === 4 && state.openTaskOverview?.(input)) {hide(); return;}
         if(pinned()&&active===button) hide();
         else show(button,true);
       });
@@ -480,17 +558,23 @@
     trigger.setAttribute("aria-expanded", "false");
     const title = document.createElement("header");
     title.id = popup.id + "-title";
+    title.textContent = "会话状态";
     popup.setAttribute("aria-labelledby", title.id);
-    const groups = Array.from({length: 2}, () => {
+    const groups = Object.fromEntries(["pending", "running", "completed"].map(key => {
       const section = document.createElement("section");
       const heading = document.createElement("h3");
       const list = document.createElement("ul");
       section.append(heading, list);
-      return {section, heading, list};
-    });
+      return [key, {section, heading, list}];
+    }));
+    const labels = {
+      reply: "待回复", approval: "待批准", review: "待审阅", confirmation: "待确认",
+      running: "运行中", busy: "忙碌", background: "后台任务", canceling: "取消中",
+      success: "已完成", error: "运行异常", canceled: "已取消", interrupted: "已中断", limit: "达到限制"
+    };
     const empty = document.createElement("p");
-    empty.textContent = "没有待查看的已完成会话";
-    popup.append(title, ...groups.map(group => group.section), empty);
+    empty.textContent = "暂无会话动态";
+    popup.append(title, ...Object.values(groups).map(group => group.section), empty);
     control.append(trigger, popup);
     const events = new AbortController();
     const listen = {signal: events.signal};
@@ -562,32 +646,34 @@
         close();
         return;
       }
-      const {running, completed} = activity;
-      const key = JSON.stringify([running, completed, current]);
+      const {pending = [], running, completed} = activity;
+      const key = JSON.stringify([pending, running, completed, current]);
       if (key === previous) return;
       previous = key;
-      const hasRunning = running.length > 0;
-      const hasCompleted = completed.length > 0;
-      const mixed = hasRunning && hasCompleted;
-      const attention = completed.some(item => item.outcome !== "success");
-      const completionLabel = attention ? "已结束 · 未查看" : "已完成 · 未查看";
-      const label = hasRunning ? "运行中" : attention ? "待查看" : "已完成";
-      trigger.textContent = label + " " + value(hasRunning ? running.length : completed.length);
-      if (hasRunning) trigger.removeAttribute("aria-description");
-      else trigger.setAttribute("aria-description", completionLabel);
-      trigger.toggleAttribute("data-active", hasRunning || hasCompleted);
-      trigger.toggleAttribute("data-completed", !hasRunning && !attention);
-      trigger.toggleAttribute("data-attention", !hasRunning && attention);
-      title.textContent = mixed ? "会话状态" : hasRunning ? "运行中的会话" : completionLabel;
-      empty.hidden = hasRunning || hasCompleted;
+      const pendingStates = Object.groupBy(pending, item => item.state);
+      const stateNames = Object.keys(pendingStates);
+      const pendingLabel = stateNames.length === 1 ? labels[stateNames[0]] : "待处理";
+      const runningLabel = running.length && running.every(item => item.state === running[0].state)
+        ? labels[running[0].state] || "运行中" : "运行中";
+      const hasActive = pending.length || running.length;
+      const hasIssues = completed.some(item => item.outcome !== "success");
+      const counts = [pending.length && `${pendingLabel} ${value(pending.length)}`,
+        running.length && `${runningLabel} ${value(running.length)}`].filter(Boolean);
+      const unread = completed.length && `${hasIssues ? "待查看" : "已完成"} ${value(completed.length)}`;
+      trigger.textContent = counts.join(" · ") || unread || "会话状态";
+      trigger.setAttribute("aria-description", [...counts, unread].filter(Boolean).join("，") || empty.textContent);
+      trigger.toggleAttribute("data-active", Boolean(hasActive || completed.length));
+      trigger.toggleAttribute("data-completed", !hasActive && !hasIssues);
+      trigger.toggleAttribute("data-attention", Boolean(pending.length || !hasActive && hasIssues));
+      empty.hidden = Boolean(hasActive || completed.length);
       const focusedId = popup.contains(document.activeElement) && document.activeElement.dataset.conversation;
       let focusedLink;
-      [running, completed].forEach((items, index) => {
-        const {section, heading, list} = groups[index];
+      for (const [name, label, items] of [["pending", "待处理", pending],
+        ["running", "执行中", running], ["completed", "已结束 · 未查看", completed]]) {
+        const {section, heading, list} = groups[name];
         section.hidden = !items.length;
-        heading.hidden = !mixed;
-        heading.textContent = (index === 0 ? "运行中" : completionLabel) + " " + value(items.length);
-        list.replaceChildren(...items.map(({id, title, background, outcome}) => {
+        heading.textContent = label + " " + value(items.length);
+        list.replaceChildren(...items.map(({id, title, state, outcome, subagent}) => {
           const row = document.createElement("li");
           const link = document.createElement("a");
           link.href = "/c/" + id;
@@ -597,18 +683,18 @@
           name.textContent = title;
           name.title = title;
           link.append(name);
-          const outcomeLabel = {error:"运行异常", canceled:"已取消", interrupted:"已中断", limit:"达到限制"}[outcome];
-          if (background || outcomeLabel) {
+          const statusLabel = labels[state || outcome];
+          if (statusLabel) {
             const status = document.createElement("span");
-            status.textContent = outcomeLabel || "后台任务";
-            if (outcomeLabel) status.className = "agy-usage-activity-outcome";
+            status.textContent = (subagent ? "子任务 · " : "") + statusLabel;
+            if (name === "pending" || outcome && outcome !== "success") status.className = "agy-usage-activity-outcome";
             link.append(status);
           }
           if (id === focusedId) focusedLink = link;
           row.append(link);
           return row;
         }));
-      });
+      }
       if (focusedId && opened()) (focusedLink || trigger).focus({preventScroll: true});
       if (opened()) positionBelow(trigger, popup);
     };
@@ -885,7 +971,233 @@
     };
   };
 
-  state.render = ({ sessions, quotas, completed, preview = {}, activity = null, fileResult = null }) => {
+  let sidebarData;
+  let sidebarActivity;
+  let sidebarPanel;
+  let sidebarList;
+  let sidebarProject = "";
+  let sidebarKey = "";
+  let renderedSidebarData;
+  function updateSidebar(activity, incoming) {
+    sidebarActivity = activity;
+    if (incoming !== undefined) sidebarData = incoming;
+    const data = sidebarData;
+    const list = document.querySelector('[data-testid="conversation-list-sidebar"]');
+    const navigation = list?.closest('[role="navigation"], nav');
+    if (!navigation || !data || !activity) {
+      sidebarPanel?.remove();
+      return;
+    }
+    const make = (tag, text, className) => {
+      const node = document.createElement(tag);
+      if (text) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    };
+    function action(text, handler, className) {
+      const button = make("button", text, className);
+      button.type = "button";
+      if (handler) button.addEventListener("click", handler);
+      return button;
+    }
+    async function save(kind, key) {
+      const outcome = await state.sendLocalAction?.("sidebar-settings", {kind, key});
+      if (!sidebarPanel?.isConnected) return;
+      const message = sidebarPanel.querySelector(".agy-side-message");
+      message.hidden = Boolean(outcome?.settings);
+      message.textContent = outcome?.settings ? "" : (outcome?.error || "本地设置暂不可用");
+      if (outcome?.settings) {
+        sidebarData = {...sidebarData, settings:outcome.settings};
+        updateSidebar(sidebarActivity);
+      }
+    }
+    if (!sidebarPanel?.isConnected || sidebarList !== list || !navigation.contains(sidebarPanel)) {
+      sidebarPanel?.remove();
+      sidebarList = list;
+      sidebarPanel = make("div");
+      sidebarPanel.setAttribute("data-agy-usage-sidebar", "");
+      for (const [kind, label] of [["activity", "进行中"], ["pinned", "已置顶"], ["recent", "最近会话"]]) {
+        const section = make("section");
+        section.dataset.group = kind;
+        const heading = make("div", "", "agy-side-heading");
+        const body = make("div", "", "agy-side-body");
+        body.id = "agy-usage-sidebar-" + kind;
+        const toggle = action("", () => {
+          show(body.hidden);
+          sessionStorage.setItem(body.id, String(!body.hidden));
+        }, "agy-side-toggle");
+        function show(expanded) {
+          body.hidden = !expanded;
+          toggle.setAttribute("aria-expanded", String(expanded));
+        }
+        toggle.setAttribute("aria-controls", body.id);
+        toggle.append(make("span", label), make("span", "", "agy-side-count"));
+        const saved = sessionStorage.getItem(body.id);
+        show(saved === null ? kind !== "recent" : saved === "true");
+        heading.append(toggle);
+        if (kind === "recent") {
+          const filter = action("⋯", null, "agy-side-options");
+          filter.title = "最近会话选项";
+          filter.setAttribute("aria-label", filter.title);
+          const controls = make("div", "", "agy-side-settings");
+          controls.id = "agy-usage-recent-settings";
+          controls.setAttribute("popover", "auto");
+          filter.setAttribute("popovertarget", controls.id);
+          const projectLabel = make("label", "项目");
+          const picker = make("select", "", "agy-side-project");
+          picker.addEventListener("change", () => {
+            sidebarProject = picker.value;
+            show(true);
+            sessionStorage.setItem(body.id, "true");
+            updateSidebar(sidebarActivity);
+          });
+          projectLabel.append(picker);
+          const limitLabel = make("label", "显示条数");
+          const limit = make("select", "", "agy-side-limit");
+          limit.append(...[3,6,12,0].map(n => new Option(n ? n + " 条" : "全部", String(n))));
+          limit.addEventListener("change", () => {
+            show(true);
+            sessionStorage.setItem(body.id, "true");
+            save("limit", Number(limit.value));
+          });
+          limitLabel.append(limit);
+          const pinProject = action("置顶项目", () => save("projects", sidebarProject), "agy-side-project-pin");
+          const search = action("搜索历史会话…", () => {
+            controls.hidePopover();
+            state.openTaskSearch?.(filter);
+          });
+          controls.append(projectLabel, limitLabel, pinProject, search);
+          heading.append(filter, controls);
+        }
+        section.append(heading, body);
+        sidebarPanel.append(section);
+      }
+      const message = make("p", "", "agy-side-empty agy-side-message");
+      message.setAttribute("role", "status");
+      message.hidden = true;
+      sidebarPanel.append(message);
+      // Keep the host's inner project virtualizer untouched. Its outer scroller can hold both sections.
+      const scroll = list.parentElement?.closest('[class~="overflow-y-auto"]');
+      const parent = scroll && navigation.contains(scroll) ? scroll : navigation;
+      sidebarPanel.toggleAttribute("data-in-scroll", parent !== navigation);
+      let anchor = list;
+      while (anchor.parentElement !== parent) anchor = anchor.parentElement;
+      anchor.before(sidebarPanel);
+      sidebarKey = "";
+    }
+    const unread = unreadCompletions(activity.completed);
+    const dynamic = [...(activity.pending || []), ...activity.running, ...unread];
+    const currentSession = /^\/c\/([^/]+)/.exec(location.pathname)?.[1] || "";
+    const key = JSON.stringify([dynamic, sidebarProject, currentSession]);
+    if (key === sidebarKey && data === renderedSidebarData) return;
+    sidebarKey = key;
+    renderedSidebarData = data;
+    const {settings, projects, sessions} = data;
+    const byId = new Map(sessions.map(item => [item.id, item]));
+    const labels = {reply:"待回复", approval:"待批准", review:"待审阅", confirmation:"待确认",
+      running:"运行中", busy:"忙碌", background:"后台任务", canceling:"取消中", success:"未查看",
+      error:"运行异常", canceled:"已取消", interrupted:"已中断", limit:"达到限制"};
+    function link(id, title, project = false) {
+      const href = project ? "/?project=" + id : "/c/" + id;
+      const a = make("a", title);
+      a.href = href;
+      a.title = title;
+      if (!project && id === currentSession) a.setAttribute("aria-current", "page");
+      a.addEventListener("click", event => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        const native = list.querySelector(`a[href="${CSS.escape(href)}"]`);
+        const router = window.__TSR_ROUTER__;
+        if (native) { event.preventDefault(); native.click(); }
+        else if (typeof router?.navigate === "function") {
+          const route = project ? "/" : "/c/$cascadeId";
+          if (!router.routesByPath?.[route]) return;
+          event.preventDefault();
+          router.navigate(project ? {to:route, search:{project:id}} : {to:route, params:{cascadeId:id}});
+        }
+      });
+      return a;
+    }
+    function row(item, pin = false) {
+      const line = make("div", "", "agy-side-row");
+      line.append(link(item.id, item.title));
+      const state = item.state || item.outcome;
+      const badge = labels[state];
+      if (state === "success") {
+        const dot = make("span", "", "agy-side-unread");
+        dot.setAttribute("role", "img");
+        dot.setAttribute("aria-label", "未读");
+        line.append(dot);
+      } else if (["running", "busy", "background"].includes(state)) {
+        const dots = make("span", "", "agy-side-running");
+        dots.setAttribute("role", "img");
+        dots.setAttribute("aria-label", badge);
+        dots.title = badge;
+        dots.append(make("i"), make("i"), make("i"), make("i"));
+        line.append(dots);
+      } else if (badge) {
+        const mark = make("small", badge);
+        if (["reply", "approval", "review", "confirmation"].includes(state)) mark.dataset.tone = "waiting";
+        line.append(mark);
+      }
+      if (pin) {
+        const pinned = settings.sessions.includes(item.id);
+        const button = action(pinned ? "−" : "+", () => save("sessions", item.id));
+        button.className = "agy-side-pin";
+        button.title = pinned ? "取消置顶" : "置顶";
+        button.setAttribute("aria-label", button.title + " " + item.title);
+        line.append(button);
+      }
+      return line;
+    }
+    const picker = sidebarPanel.querySelector(".agy-side-project");
+    const projectKey = JSON.stringify(projects);
+    if (picker.dataset.projectKey !== projectKey) {
+      picker.replaceChildren(new Option("全部项目", ""), ...Object.entries(projects).filter(([id]) => id !== "unassigned")
+        .toSorted((a, b) => a[1].localeCompare(b[1])).map(([id, title]) => new Option(title, id)));
+      picker.dataset.projectKey = projectKey;
+    }
+    if (sidebarProject && !Object.hasOwn(projects, sidebarProject)) sidebarProject = "";
+    picker.value = sidebarProject;
+    sidebarPanel.querySelector(".agy-side-limit").value = String(settings.limit);
+    const pinProject = sidebarPanel.querySelector(".agy-side-project-pin");
+    pinProject.hidden = !sidebarProject;
+    pinProject.textContent = (settings.projects.includes(sidebarProject) ? "取消置顶项目" : "置顶项目");
+    const pinned = settings.sessions.map(id => byId.get(id)).filter(Boolean).map(item => row(item, true));
+    for (const id of settings.projects.filter(id => projects[id])) {
+      const line = make("div", "", "agy-side-row");
+      const unpin = action("−", () => save("projects", id));
+      unpin.className = "agy-side-pin";
+      unpin.title = "取消置顶项目";
+      unpin.setAttribute("aria-label", unpin.title + " " + projects[id]);
+      line.append(link(id, projects[id], true), unpin);
+      pinned.unshift(line);
+    }
+    const recent = sessions.filter(item => !sidebarProject || item.project === sidebarProject);
+    function fill(kind, title, count, children) {
+      const section = sidebarPanel.querySelector(`[data-group="${kind}"]`);
+      section.hidden = kind !== "recent" && !children.length;
+      const toggle = section.querySelector(".agy-side-toggle");
+      const body = section.lastElementChild;
+      toggle.firstElementChild.textContent = title;
+      toggle.lastElementChild.textContent = count ?? "";
+      const active = document.activeElement;
+      const href = body.contains(active) ? active.closest(".agy-side-row")?.querySelector("a").getAttribute("href") : null;
+      body.replaceChildren(...children);
+      if (href) {
+        const link = body.querySelector(`a[href="${CSS.escape(href)}"]`);
+        const target = active.matches("button") ? link?.nextElementSibling : link;
+        (target || toggle).focus({preventScroll:true});
+      }
+    }
+    const dynamicTitle = unread.length ? (activity.running.length || activity.pending?.length ? "未读 / 进行中" : "未读") : "进行中";
+    fill("activity", dynamicTitle, dynamic.length, dynamic.map(item => row(item)));
+    fill("pinned", "已置顶", pinned.length, pinned);
+    const shown = recent.slice(0, settings.limit || undefined);
+    fill("recent", "最近会话", null, shown.length ? shown.map(item => row(item, true))
+      : [make("p", "暂无最近会话", "agy-side-empty")]);
+  }
+
+  state.render = ({ sessions, quotas, completed, preview = {}, activity = null, fileResult = null, sidebar, children = {} }) => {
     if (completed) state.finish?.(completed);
     if (fileResult) state.finishFileAction?.(fileResult);
     placeLaunchers();
@@ -976,15 +1288,15 @@
         title:"剩余额度",value:quota?.group||"",rows:periods.map(item=>[item[0],item[1].split("北京时间 ")[1]||"暂无重置时间"])
       });
       const task = (reading?.id === conversation(input) && reading.usage?.task_progress) || {};
-      const taskState = task.background ? "有后台活动"
-        : {running:"进行中",waiting:"等待操作",idle:"会话空闲"}[task.state] || "状态未记录";
+      const taskState = task.background ? "后台运行"
+        : {running:"运行中",waiting:"待处理",idle:"会话空闲",success:"已完成",error:"异常",canceled:"已取消",limit:"达到限制"}[task.state] || "状态未记录";
       const planned = task.total > 0;
       const progress = planned ? 100 * task.done / task.total : null;
       const percent = planned ? value(Math.floor(progress), "%") : null;
       const badge = stats[4].button;
       badge.hidden = !planned;
       badge.toggleAttribute("data-measured", planned);
-      badge.toggleAttribute("data-complete", progress === 100);
+      badge.toggleAttribute("data-complete", progress === 100 && task.state === "success" && !task.background);
       badge.style.setProperty("--agy-usage-fraction", planned ? progress + "%" : "0%");
       const phase = {planning:"规划或复核",implementing:"实施"}[task.last_phase];
       assign(4,percent ? "任务 " + percent : taskState,{
@@ -992,6 +1304,7 @@
         rows:[["会话状态",taskState],
           ...(phase ? [["最近一次模型调用",phase]] : []),
           ...(planned ? [["已完成",value(task.done)+" / "+value(task.total)+" 项"],["进行中",value(task.in_progress)+" 项"]] : [])],
+        items: task.items,
         note:task.source === "native" ? "按本轮 Antigravity 原生任务清单统计。"
           : "按本轮计划文件中的任务清单统计。"
       });
@@ -1009,10 +1322,14 @@
       bar.usage.ring.style.setProperty("--agy-usage-fraction", fraction + "%");
     });
     updateHeader(sessions, preview, activity);
+    updateSidebar(activity, sidebar);
+    state.updateTaskOverviews?.({sessions, quotas, activity, children});
   };
   state.remove = () => {
     state.dismiss?.();
     state.removeFileMenu?.();
+    state.removeTaskOverviews?.();
+    sidebarPanel?.remove();
     for (const bar of bars.values()) { bar.usage.destroy(); bar.remove(); }
     styles.remove();
     for (const button of launchers.values()) button.destroy();
