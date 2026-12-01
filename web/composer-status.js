@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 68) return;
+  if (window[key]?.version === 69) return;
   window[key]?.remove();
-  const state = window[key] = { version: 68, request: null };
+  const state = window[key] = { version: 69, request: null };
   const dashboardCache = new Map();
   const bars = new Map();
   const launchers = new Map();
@@ -43,7 +43,14 @@
   }
 
   function conversation(input) {
-    return input.closest("[data-cascade-id]")?.getAttribute("data-cascade-id") || "";
+    const own = input.closest("[data-cascade-id]");
+    if (own) return own.getAttribute("data-cascade-id") || "";
+    // Side Question 面板的输入框是「面板会话视图」的兄弟节点，祖先链上没有 cascade id，
+    // 只能回退到面板内部取，否则侧边栏会话永远匹配不到读数（显示「会话 — / Token —」）。
+    const panel = input.closest('[data-side-panel-body], [data-testid="side-question-tab-content"]');
+    const view = panel && (panel.querySelector('[data-testid="side-question-tab-conversation"][data-cascade-id]')
+      || panel.querySelector("[data-cascade-id]"));
+    return view?.getAttribute("data-cascade-id") || "";
   }
 
   function modelTrigger(input) {
