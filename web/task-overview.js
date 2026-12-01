@@ -364,7 +364,44 @@
       panel.update(context);
     }
   }
-  state.updateTaskOverviews = payload => { latest = payload; syncPanels(); };
+  function syncTurnMetrics(sessions) {
+    const active = new Set();
+    for (const view of document.querySelectorAll(viewSelector)) {
+      const reading = sessions.find(item => item.id === view.dataset.cascadeId);
+      if (!reading?.usage.turn_metrics?.length) continue;
+      const anchors = new Map([...view.querySelectorAll("[data-step-list] > [data-step-index]")]
+        .map(anchor => [Number(anchor.dataset.stepIndex), anchor]));
+      for (const turn of reading.usage.turn_metrics) {
+        const anchor = anchors.get(turn.response);
+        if (!anchor) continue;
+        let details = anchor.nextElementSibling;
+        if (!details?.classList.contains("agy-turn-metrics")) {
+          details = element("details", "", "agy-turn-metrics");
+          anchor.after(details);
+        }
+        active.add(details);
+        const signature = JSON.stringify(turn);
+        if (details.dataset.reading === signature) continue;
+        details.dataset.reading = signature;
+        const money = turn.usd == null ? "—" : "$" + turn.usd.toLocaleString("zh-CN", {maximumFractionDigits: 4});
+        const hit = turn.input ? formatter.format(100 * turn.cached / turn.input) + "%" : "—";
+        const caption = ["本轮统计", turn.elapsed != null && duration(turn.elapsed), formatter.format(turn.tokens) + " Token"].filter(Boolean);
+        const summary = element("summary", caption.join(" · "));
+        const list = element("dl");
+        for (const [label, reading] of [
+          ["到最后一条回复", duration(turn.elapsed)], ["模型累计生成", duration(turn.model_seconds)],
+          ["工具累计用时", duration(turn.tool_seconds)], ["平均首 Token", duration(turn.ttft)],
+          ["缓存读取 / 命中", formatter.format(turn.cached) + " / " + hit], ["API 参考费用", money]
+        ]) list.append(element("dt", label), element("dd", reading));
+        details.replaceChildren(summary, list);
+      }
+    }
+    for (const details of document.querySelectorAll(".agy-turn-metrics")) {
+      if (!active.has(details)) details.remove();
+    }
+  }
+  state.updateTaskOverviews = payload => { latest = payload; syncPanels(); syncTurnMetrics(payload.sessions); };
+  state.openUsageConversation = id => jump({id});
   state.openTaskOverview = input => {
     const host = input.closest(hostSelector);
     if (!host || !contextFor(host).id) return false;
@@ -378,16 +415,29 @@
     return true;
   };
 
-  function openLibrary(view, context, opener) {
+  let openNativeSearch = false;
+  function openLibrary(view, context, opener, nativeSearch = false) {
     dialog?.close();
     const popup = element("dialog");
     popup.setAttribute("data-agy-task-library", "");
     popup.setAttribute("aria-label", "会话工作台");
     const headline = element("header");
-    headline.append(element("strong", "会话工作台"), button("关闭", () => popup.close()));
+    const tools = element("div", "", "agy-task-library-actions");
+    let findByTitle = false;
+    if (nativeSearch) {
+      tools.append(button("按标题查找", () => {
+        findByTitle = true;
+        popup.close();
+      }));
+    }
+    tools.append(button("关闭", () => popup.close()));
+    headline.append(element("strong", nativeSearch ? "全文搜索" : "会话工作台"), tools);
     const nav = element("nav");
     nav.setAttribute("aria-label", "会话工作台页面");
+    nav.setAttribute("role", "tablist");
     const body = element("div", "", "agy-task-library-body");
+    body.setAttribute("role", "tabpanel");
+    body.tabIndex = 0;
     const notice = element("p", "", "agy-task-notice");
     notice.setAttribute("role", "status");
     const content = element("div");
@@ -398,11 +448,25 @@
     let generation = 0;
     let pending = false;
     const panels = new Map();
+    const tabPrefix = "agy-workspace-" + crypto.randomUUID();
     for (const [key, label] of [["search","历史搜索"],["bookmarks","轮次书签"],["outputs","任务产出"],["usage","耗时与用量"]]) {
       const control = button(label, () => show(key));
+      control.id = tabPrefix + "-" + key;
+      control.setAttribute("role", "tab");
       nav.append(control);
       panels.set(key, control);
     }
+    nav.addEventListener("keydown", event => {
+      const controls = [...panels.values()];
+      const index = controls.indexOf(event.target);
+      if (index === -1) return;
+      const next = {ArrowLeft:(index + controls.length - 1) % controls.length,
+        ArrowRight:(index + 1) % controls.length, Home:0, End:controls.length - 1}[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      for (const [i, control] of controls.entries()) control.tabIndex = next === i ? 0 : -1;
+      controls[next].focus();
+    });
     async function request(action, fields, draw) {
       if (pending) { notice.textContent = "正在读取本机记录，请稍候。"; return; }
       const ticket = generation;
@@ -438,7 +502,6 @@
         });
       });
       target.append(form);
-      input.focus();
     }
     function resultList(results, list) {
       list.replaceChildren();
@@ -535,9 +598,10 @@
       activeView = key;
       generation++;
       for (const [name, control] of panels) {
-        if (name === key) control.setAttribute("aria-current", "page");
-        else control.removeAttribute("aria-current");
+        control.setAttribute("aria-selected", String(name === key));
+        control.tabIndex = name === key ? 0 : -1;
       }
+      body.setAttribute("aria-labelledby", panels.get(key).id);
       notice.textContent = "";
       content.replaceChildren();
       if (key === "search") searchView();
@@ -570,15 +634,30 @@
       generation++;
       if (dialog === popup) dialog = null;
       popup.remove();
-      if (opener?.isConnected) opener.focus();
+      if (opener?.isConnected) {
+        if (findByTitle) {
+          openNativeSearch = true;
+          try { opener.click(); }
+          finally { openNativeSearch = false; }
+        } else opener.focus();
+      }
     }, {once:true});
     popup.showModal();
     show(view);
+    if (view === "search") content.querySelector("input").focus();
+    else panels.get(view).focus();
   }
-  state.openTaskSearch = opener => {
+  state.openTaskSearch = (opener, nativeSearch = false) => {
     const host = [...document.querySelectorAll(hostSelector)].find(node => node.querySelector(viewSelector));
-    openLibrary("search", host ? contextFor(host) : {}, opener);
+    openLibrary("search", host ? contextFor(host) : {}, opener, nativeSearch);
   };
+  document.addEventListener("click", event => {
+    const control = event.target.closest?.('[data-testid="sidebar-search-button"]');
+    if (!control || openNativeSearch || !state.sendLocalAction) return;
+    event.preventDefault();
+    event.stopPropagation();
+    state.openTaskSearch(control, true);
+  }, {capture:true, signal:lifecycle.signal});
   state.installTaskOverview = css => {
     const style = element("style", css);
     style.setAttribute("data-agy-task-style", "");
@@ -587,6 +666,7 @@
   state.removeTaskOverviews = () => {
     lifecycle.abort();
     for (const panel of panels.values()) panel.remove();
+    for (const details of document.querySelectorAll(".agy-turn-metrics")) details.remove();
     dialog?.close();
     clearTimeout(toastTimer);
     toast?.remove();

@@ -1,12 +1,196 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 69) return;
+  if (window[key]?.version === 74) return;
   window[key]?.remove();
-  const state = window[key] = { version: 69, request: null };
+  const state = window[key] = { version: 74, request: null };
+  const projectEvents = new AbortController();
+  const sidebarSelector = '[role="navigation"][aria-label="Sidebar"], nav[aria-label="Sidebar"]';
+  let dropSidebar;
+  let dropTimer;
+  let addingProject = false;
+  function resetDrop() {
+    clearTimeout(dropTimer);
+    dropSidebar?.removeAttribute("data-agy-folder-drop");
+    dropSidebar = undefined;
+  }
+  function projectService(element) {
+    let fiber = element?.[Object.keys(element).find(key => key.startsWith("__reactFiber$"))];
+    for (; fiber; fiber = fiber.return) {
+      const service = fiber.memoizedProps?.value?.core?.projectManagementService;
+      if (typeof service?.createProject === "function" && typeof service?.resolveFolderOrThrow === "function"
+          && typeof service.lsClient?.statUri === "function") return service;
+    }
+  }
+  function projectNotice(message) {
+    if (projectEvents.signal.aborted) return;
+    const note = document.createElement("p");
+    note.className = "agy-usage-toast";
+    note.dataset.agyProjectNotice = "";
+    note.setAttribute("role", "status");
+    note.textContent = message;
+    document.querySelector("[data-agy-project-notice]")?.remove();
+    document.body.append(note);
+    setTimeout(() => note.remove(), 3400);
+  }
+  function revealProject(name, deadline = performance.now() + 1600) {
+    if (projectEvents.signal.aborted) return;
+    const button = [...document.querySelectorAll('[data-testid="project-header"]')]
+      .find(control => control.dataset.projectLabel === name);
+    if (button) {
+      if (button.getAttribute("aria-expanded") === "false") button.click();
+      button.scrollIntoView({block:"nearest"});
+    } else if (performance.now() < deadline) {
+      setTimeout(() => revealProject(name, deadline), 120);
+    }
+  }
+  function folderKey(uri) {
+    try { return decodeURIComponent(new URL(uri).pathname).replace(/\/+$/, "").toLowerCase(); }
+    catch { return ""; }
+  }
+  async function addDroppedProjects(service, paths) {
+    const known = (service.projectsStateProvider?.getState?.() || []).map(item => item.project).filter(Boolean);
+    const results = [];
+    for (const path of new Set(paths)) {
+      const local = path.replaceAll("\\", "/");
+      if (!/^[A-Z]:\/[^:\x00-\x1f]*$/i.test(local)) continue;
+      const uri = "file:///" + local.split("/").map((part, i) => i ? encodeURIComponent(part) : part).join("/");
+      const key = folderKey(uri);
+      if (!key) continue;
+      let resolved;
+      try {
+        const stat = await service.lsClient.statUri({uri});
+        if (stat?.fileType !== 2) continue;
+        resolved = await service.resolveFolderOrThrow(uri);
+      }
+      catch { continue; }
+      if (projectEvents.signal.aborted) break;
+      const duplicate = known.find(project => project.projectResources?.resources?.some(({type}) =>
+        folderKey(type?.case === "folderUri" ? type.value : type?.value?.folderUri) === key));
+      if (duplicate) {
+        if (duplicate.archived) projectNotice("项目已归档，可在项目列表中恢复");
+        else results.push(duplicate.name);
+        continue;
+      }
+      const base = local.replace(/\/+$/, "").split("/").at(-1);
+      let name = base;
+      let i = 2;
+      while (known.some(project => project.name === name)) name = `${base} (${i++})`;
+      let type = {case:"folderUri", value:uri};
+      if (resolved?.type === 1) {
+        let defaultBranch = "";
+        try {
+          const repos = await service.getRepoInfos?.([uri]);
+          const branches = repos?.[0]?.branches || [];
+          defaultBranch = branches.find(branch => branch.current)?.name
+            || ["main", "master"].find(name => branches.some(branch => branch.name === name)) || "";
+        } catch {}
+        type = {case:"gitFolder", value:{folderUri:uri,defaultBranch}};
+      }
+      const project = {id:crypto.randomUUID(), name, isWorkspaceOnly:false,
+        projectResources:{resources:[{type}]}, settings:{fileAccessPolicy:0, internetPolicy:0, autoExecutionPolicy:0}};
+      try {
+        await service.createProject(project);
+        if (!service.projectsStateProvider?.getState?.()?.some(item => item.project?.id === project.id)) {
+          service.addPlaceholderProject?.(project);
+        }
+      } catch {
+        projectNotice("暂时无法创建项目，请使用侧栏的添加项目按钮");
+        return;
+      }
+      known.push(project);
+      results.push(name);
+    }
+    if (projectEvents.signal.aborted) return;
+    if (results.length) {
+      revealProject(results[0]);
+      projectNotice(results.length === 1 ? "已打开项目 · " + results[0] : `已处理 ${results.length} 个项目`);
+    } else if (!document.querySelector("[data-agy-project-notice]")) {
+      projectNotice("请拖入本机文件夹");
+    }
+  }
+  function canAcceptDrop(event) {
+    return event.isTrusted && !addingProject && window.sshRemote?.kind !== "ssh" &&
+      Array.from(event.dataTransfer?.types || []).includes("Files") &&
+      typeof window.electronNative?.getPathForFile === "function" && event.target.closest?.(sidebarSelector);
+  }
+  document.addEventListener("dragover", event => {
+    const sidebar = canAcceptDrop(event);
+    if (!sidebar) { resetDrop(); return; }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    if (dropSidebar !== sidebar) resetDrop();
+    dropSidebar = sidebar;
+    sidebar.setAttribute("data-agy-folder-drop", "");
+    clearTimeout(dropTimer);
+    dropTimer = setTimeout(resetDrop, 180);
+  }, {capture:true, signal:projectEvents.signal});
+  document.addEventListener("drop", async event => {
+    resetDrop();
+    const sidebar = canAcceptDrop(event);
+    if (!sidebar) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const service = projectService(sidebar.querySelector('[data-testid="sidebar-add-project-button"]'));
+    if (!service) { projectNotice("当前窗口无法拖入项目，请使用添加项目按钮"); return; }
+    addingProject = true;
+    try {
+      const paths = [...event.dataTransfer.files].slice(0, 12).map(file => window.electronNative.getPathForFile(file))
+        .filter(path => typeof path === "string" && path.length > 0 && path.length <= 4096);
+      await addDroppedProjects(service, paths);
+    }
+    catch { projectNotice("无法读取拖入的文件夹"); }
+    finally { addingProject = false; }
+  }, {capture:true, signal:projectEvents.signal});
+  const displayDefaults = {remember:true, view:"daily", chart:"heat", metric:"total", icons:false, titleUnread:false};
+  state.display = {...displayDefaults};
+  let displayChanges;
+  let displaySerial = 0;
+  let unreadCount = 0;
+  let titlePrefix = "";
+  function paintUnreadTitle() {
+    const title = document.title;
+    const original = titlePrefix && title.startsWith(titlePrefix) ? title.slice(titlePrefix.length) : title;
+    titlePrefix = state.display.titleUnread && unreadCount && (document.hidden || !document.hasFocus())
+      ? `(${unreadCount}) ` : "";
+    if (title !== titlePrefix + original) document.title = titlePrefix + original;
+  }
+  window.addEventListener("focus", paintUnreadTitle);
+  window.addEventListener("blur", paintUnreadTitle);
+  document.addEventListener("visibilitychange", paintUnreadTitle);
+  state.setDisplay = patch => {
+    Object.assign(state.display, patch);
+    displayChanges = {id: ++displaySerial, patch: {...displayChanges?.patch, ...patch}};
+    state.displayNotice?.("");
+    paintUnreadTitle();
+    for (const slot of bars.values()) slot.usage.layout();
+  };
   const dashboardCache = new Map();
   const bars = new Map();
   const launchers = new Map();
   const viewedCompletions = new Map();
+  const completionStorageKey = "agy-usage:completion-receipts";
+  let completionBaseline = Date.now() / 1000;
+  function saveCompletionReceipts() {
+    try {
+      sessionStorage.setItem(completionStorageKey, JSON.stringify({
+        baseline:completionBaseline, viewed:[...viewedCompletions]
+      }));
+    } catch {}
+  }
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(completionStorageKey));
+    if (Number.isFinite(saved?.baseline)) {
+      completionBaseline = Math.min(completionBaseline, saved.baseline);
+      if (Array.isArray(saved.viewed)) {
+        for (const pair of saved.viewed.slice(-512)) {
+          if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+            viewedCompletions.set(pair[0], pair[1]);
+          }
+        }
+      }
+    }
+  } catch {}
+  saveCompletionReceipts();
   const selector = '[data-testid="agent-input-box"]';
   const attr = "data-agy-usage-status";
   const launcherAttr = "data-agy-usage-launcher";
@@ -78,6 +262,9 @@
 
   const styles = document.createElement("style");
   styles.textContent = `
+    [data-agy-usage-dashboard]::backdrop {background:var(--agy-usage-scrim)}
+    [data-agy-folder-drop] {outline:2px dashed var(--agy-usage-accent);outline-offset:-4px;border-radius:var(--agy-usage-radius-card)}
+    [data-agy-folder-drop] [data-testid="sidebar-add-project-button"] {background:var(--agy-usage-accent-soft);color:var(--agy-usage-accent)}
     [data-agy-usage-slot] {min-inline-size:0;align-self:stretch;padding-inline:4px}
     .agy-composer-footer:has(> [data-agy-usage-slot]) {display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr) max-content;grid-template-areas:"native usage actions"}
     .agy-composer-footer:has(> [data-agy-usage-slot]) > :first-child {grid-area:native}
@@ -92,6 +279,7 @@
     [data-agy-usage-status] .agy-usage-compact {display:none}
     [data-agy-usage-status] [data-reading="short"] .agy-usage-full {display:none}
     [data-agy-usage-status] [data-reading="short"] .agy-usage-compact {display:inline}
+    [data-agy-usage-status][data-icons] .agy-usage-reading {display:none}
     [data-agy-usage-status] .agy-usage-summary {padding-inline:6px}
     [data-agy-usage-status] .agy-usage-pill[hidden] {display:none}
     [data-agy-usage-status][data-measuring] .agy-usage-pill {display:inline-flex}
@@ -130,6 +318,11 @@
     [data-agy-usage-popup] summary {cursor:pointer;color:var(--agy-usage-ink)}
     [data-agy-usage-popup] ol {padding-inline-start:20px;max-height:170px;overflow:auto;margin:6px 0}
     [data-agy-usage-popup] li[data-done] {color:var(--agy-usage-dim)}
+    .agy-usage-throughput {margin:12px 0 0;padding-top:8px;border-top:1px solid var(--agy-usage-line)}
+    .agy-usage-throughput figcaption {display:flex;justify-content:space-between;gap:8px;color:var(--agy-usage-dim)}
+    .agy-usage-throughput > div {display:grid;grid-auto-flow:column;grid-auto-columns:1fr;align-items:end;gap:3px;height:32px;margin-top:6px}
+    .agy-usage-throughput i {border-radius:3px 3px 0 0;min-height:2px;background:var(--agy-usage-accent);opacity:.6}
+    .agy-usage-throughput i:last-child {opacity:1}
     [data-agy-usage-sidebar] {margin-inline:8px;flex:none;font-family:var(--agy-usage-font);
       --agy-side-muted:var(--agy-usage-dim);
       --agy-side-hover:var(--agy-usage-hover);
@@ -174,7 +367,7 @@
       color:var(--agy-usage-ink);box-shadow:var(--agy-usage-shadow);font:12.5px/1.5 var(--agy-usage-font)}
     [data-agy-usage-sidebar] .agy-side-settings:popover-open {display:grid;gap:10px}
     @supports (position-area:block-end span-inline-start) {
-      [data-agy-usage-sidebar] .agy-side-settings {inset:auto;margin:4px 0;position-area:block-end span-inline-start;
+      [data-agy-usage-sidebar] .agy-side-settings {inset:auto;margin:var(--agy-usage-menu-gap) 0;position-area:block-end span-inline-start;
         position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline}
     }
     [data-agy-usage-sidebar] .agy-side-settings label {display:grid;gap:4px;color:var(--agy-side-muted)}
@@ -301,6 +494,24 @@
         popup.append(meter);
       }
       popup.append(list);
+      if (content.speeds?.length > 1) {
+        const chart = document.createElement("figure");
+        chart.className = "agy-usage-throughput";
+        const caption = document.createElement("figcaption");
+        caption.textContent = `最近 ${content.speeds.length} 次有效调用 · tok/s`;
+        const bars = document.createElement("div");
+        const maximum = Math.max(...content.speeds);
+        bars.setAttribute("aria-label", content.speeds.join("、") + " Token 每秒");
+        bars.setAttribute("role", "img");
+        for (const rate of content.speeds) {
+          const mark = document.createElement("i");
+          mark.title = rate + " tok/s";
+          mark.style.height = 100 * rate / maximum + "%";
+          bars.append(mark);
+        }
+        chart.append(caption, bars);
+        popup.append(chart);
+      }
       if (content.items?.length) {
         const disclosure = document.createElement("details");
         disclosure.open = expanded ?? Boolean(content.items.some(item => item.state === "in_progress"));
@@ -411,6 +622,7 @@
       titledModel = addedTitle = undefined;
     }
     function layout() {
+      bar.toggleAttribute("data-icons", state.display.icons);
       const footer = slot.parentElement;
       const trigger = footer?.querySelector('[data-testid="model-selector-trigger"]');
       if (!footer?.classList.contains("agy-composer-footer") || !trigger || !footer.clientWidth) {
@@ -437,7 +649,7 @@
       }
       const leadingWidth = [...controls.children]
         .filter(control => !control.contains(trigger)).reduce((width, control) => width + control.offsetWidth, 0);
-      const next = JSON.stringify([footer.clientWidth, slot.clientWidth, bar.clientWidth, actions.offsetWidth, leadingWidth, ...parts.map(part => part.textContent),
+      const next = JSON.stringify([state.display.icons, footer.clientWidth, slot.clientWidth, bar.clientWidth, actions.offsetWidth, leadingWidth, ...parts.map(part => part.textContent),
         ...readings.map(pill => [pill.text.textContent, pill.short.textContent])]);
       if (next === layoutKey) return;
       layoutKey = next;
@@ -839,23 +1051,37 @@
 
   function unreadCompletions(completed) {
     const currentRevisions = new Map(completed.map(({id, revision}) => [id, revision]));
-    for (const [id, revision] of viewedCompletions) {
-      if (currentRevisions.get(id) !== revision) viewedCompletions.delete(id);
+    let changed = false;
+    const remember = (id, revision) => {
+      if (viewedCompletions.get(id) === revision) return;
+      viewedCompletions.delete(id);
+      viewedCompletions.set(id, revision);
+      changed = true;
+    };
+    for (const {id, revision, finishedAt, inferred} of completed) {
+      if (inferred && finishedAt <= completionBaseline) remember(id, revision);
     }
     // The host also treats a conversation as viewed while its window has focus.
     if (completed.length && document.visibilityState === "visible" && document.hasFocus()) {
       for (const view of document.querySelectorAll('[data-testid="conversation-view"][data-cascade-id]')) {
         const id = view.dataset.cascadeId;
         if (currentRevisions.has(id) && view.getClientRects().length && getComputedStyle(view).visibility === "visible") {
-          viewedCompletions.set(id, currentRevisions.get(id));
+          remember(id, currentRevisions.get(id));
         }
       }
     }
-    return completed.filter(({id, revision}) => viewedCompletions.get(id) !== revision);
+    if (changed) {
+      while (viewedCompletions.size > 512) viewedCompletions.delete(viewedCompletions.keys().next().value);
+      saveCompletionReceipts();
+    }
+    return completed.filter(({id, revision, finishedAt, inferred}) =>
+      viewedCompletions.get(id) !== revision && (!inferred || finishedAt > completionBaseline));
   }
 
   function updateHeader(sessions, preview, activity) {
     const readingActivity = activity && {...activity, completed: unreadCompletions(activity.completed)};
+    unreadCount = readingActivity?.completed.length || 0;
+    paintUnreadTitle();
     const usedInputs = new Set();
     for (const [toolbar, launcher] of launchers) {
       const id=conversationFor(toolbar);
@@ -894,9 +1120,13 @@
 
   state.probe = () => ({
     inputs: inputs().map(input => ({
-      id: conversation(input), model: model(input), windowMode: modelTrigger(input)?.dataset.contextWindow || ""
+      id: conversation(input), model: model(input), windowMode: modelTrigger(input)?.dataset.contextWindow || "",
+      visibleSteps: [...(input.closest('[data-testid="conversation-view"]') ||
+        input.closest('[data-testid="overview-panel-host"], [data-side-panel-body]'))
+        ?.querySelectorAll("[data-step-list] > [data-step-index]") || []].map(step => Number(step.dataset.stepIndex))
     })),
     request: state.request,
+    displayChange: displayChanges,
     fileAction: state.fileAction || null
   });
 
@@ -904,6 +1134,7 @@
     if (state.open) return;
     styles.prepend(document.createTextNode(theme));
     state.open = (id, opener) => {
+      if (state.dismiss) return;
       overlay?.close();
       let serial = 0;
       const epoch = crypto.randomUUID();
@@ -912,6 +1143,7 @@
       const dialog = document.createElement("dialog");
       dialog.setAttribute("data-agy-usage-dashboard", "");
       dialog.setAttribute("aria-label", "Antigravity 用量看板");
+      dialog.setAttribute("closedby", "any");
       style(dialog, {
         width: "min(1160px, calc(100vw - 40px))", maxWidth: "none",
         maxHeight: "min(86vh, 900px)", padding: "0", overflow: "auto", margin: "auto",
@@ -928,26 +1160,41 @@
       root.innerHTML = html;
       root.querySelector("#close-dashboard").hidden = false;
       root.querySelector("#close-dashboard").addEventListener("click", () => dialog.close());
-      const onKey = event => {
-        if (event.key === "Escape" && !event.defaultPrevented && !root.querySelector(":popover-open, select:open")) dialog.close();
-      };
-      document.addEventListener("keydown", onKey);
+      let pickerHadFocus = false;
+      dialog.addEventListener("keydown", event => {
+        if (event.key !== "Escape") return;
+        pickerHadFocus = Boolean(root.querySelector("select:open"));
+        if (pickerHadFocus) setTimeout(() => { pickerHadFocus = false; }, 0);
+        const popover = root.querySelector(":popover-open");
+        if (!popover || pickerHadFocus) return;
+        event.preventDefault();
+        popover.hidePopover();
+        root.querySelector(`[popovertarget="${CSS.escape(popover.id)}"]`)?.focus();
+      }, true);
+      dialog.addEventListener("cancel", event => {
+        if (pickerHadFocus) event.preventDefault();
+      });
+      dialog.addEventListener("pointerdown", () => { pickerHadFocus = false; }, true);
       dialog.append(host);
-      const scrim = document.createElement("div");
-      style(scrim, { position: "fixed", inset: "0", zIndex: "1000", background: "var(--agy-usage-scrim)" });
-      scrim.addEventListener("click", () => dialog.close());
-      document.body.append(scrim, dialog);
+      if (!("closedBy" in dialog)) {
+        dialog.addEventListener("click", event => {
+          if (event.target !== dialog) return;
+          const {left, right, top, bottom} = dialog.getBoundingClientRect();
+          if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dialog.close();
+        });
+      }
+      document.body.append(dialog);
       let view = null;
       const mount = () => {
-        view = state.createDashboard(root, (filters, showCached) => {
+        view = state.createDashboard(root, (filters, showCached, force) => {
           const cacheKey = JSON.stringify(filters);
           const cached = dashboardCache.get(cacheKey);
           const age = cached ? performance.now() - cached.time : Infinity;
-          if (age < 5000 && !cached.report.fx.pending) return Promise.resolve(cached.report);
+          if (!force && age < 5000 && !cached.report.fx.pending) return Promise.resolve(cached.report);
           if (age < 300000) showCached?.(cached.report);
           return new Promise((resolve, reject) => {
             pending = { resolve, reject, cacheKey };
-            state.request = { epoch, id: ++serial, filters };
+            state.request = { epoch, id: ++serial, filters, force };
             timeout = setTimeout(() => {
               pending = undefined;
               state.request = null;
@@ -977,13 +1224,11 @@
         state.finish = null;
         state.dismiss = null;
         pending?.reject(new Error("已关闭"));
-        document.removeEventListener("keydown", onKey);
-        scrim.remove();
         dialog.remove();
-        if (opener.isConnected) opener.focus();
+        if (opener?.isConnected) opener.focus();
       }, {once: true});
-      dialog.show();
       mount();
+      dialog.showModal();
     };
   };
 
@@ -1213,7 +1458,12 @@
       : [make("p", "暂无最近会话", "agy-side-empty")]);
   }
 
-  state.render = ({ sessions, quotas, completed, preview = {}, activity = null, fileResult = null, sidebar, children = {} }) => {
+  state.render = ({ sessions, quotas, completed, preview = {}, activity = null, fileResult = null, sidebar, children = {}, display, displayReceipt }) => {
+    if (displayReceipt?.id === displayChanges?.id && displayReceipt) {
+      displayChanges = undefined;
+      if (displayReceipt.error) state.displayNotice?.(displayReceipt.error);
+    }
+    if (display) Object.assign(state.display, displayDefaults, display, displayChanges?.patch);
     if (completed) state.finish?.(completed);
     if (fileResult) state.finishFileAction?.(fileResult);
     placeLaunchers();
@@ -1274,7 +1524,7 @@
           ["模型生成用时",duration(usage.model_seconds)],["工具调用用时",duration(usage.tool_seconds)],
           ["平均首 Token（TTFT）",usage.average_ttft == null ? "暂无数据" : decimal(usage.average_ttft)+" 秒"],
           ["最近输出速率",usage.speed == null ? "暂无数据" : decimal(usage.speed)+" tok/s"]
-        ]}, usage.turns == null ? "会话 —" : value(usage.turns)+"轮");
+        ], speeds:usage.speed_history}, usage.turns == null ? "会话 —" : value(usage.turns)+"轮");
       assign(1, (usage.total == null ? "Token —" : compact.format(usage.total)+" tok")
         +(usage.hit == null ? "" : " · 命中 "+decimal(usage.hit)+"%"), {
         title:"Token 用量",value:value(usage.total)+" tok",rows:[
@@ -1342,6 +1592,14 @@
     state.updateTaskOverviews?.({sessions, quotas, activity, children});
   };
   state.remove = () => {
+    projectEvents.abort();
+    resetDrop();
+    document.querySelector("[data-agy-project-notice]")?.remove();
+    unreadCount = 0;
+    paintUnreadTitle();
+    window.removeEventListener("focus", paintUnreadTitle);
+    window.removeEventListener("blur", paintUnreadTitle);
+    document.removeEventListener("visibilitychange", paintUnreadTitle);
     state.dismiss?.();
     state.removeFileMenu?.();
     state.removeTaskOverviews?.();

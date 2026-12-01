@@ -235,8 +235,11 @@ def error_diagnostic(payload):
     """Read the diagnostic fields only. Never retain error bodies or headers."""
     try:
         error = nested(nested(message(payload, (24,)), 24, (3,)), 3, (2, 5, 9))
-        text = b" ".join(v for n in (2, 9) if isinstance(v := error.get(n), bytes)).decode("utf-8", "replace")
-        codes = set(re.findall(r"No capacity available for model ([\w.-]+) on the server", text, re.I))
+    except (ValueError, TypeError):
+        return "", ""
+    text = b" ".join(v for n in (2, 9) if isinstance(v := error.get(n), bytes)).decode("utf-8", "replace")
+    codes = set(re.findall(r"No capacity available for model ([\w.-]+) on the server", text, re.I))
+    try:
         body = json.loads(error[5]) if error.get(5) else {}
         for detail in body.get("error", {}).get("details", []):
             if detail.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo":
@@ -244,7 +247,7 @@ def error_diagnostic(payload):
                 if isinstance(name, str) and re.fullmatch(r"[\w.-]{1,120}", name):
                     codes.add(name)
     except (ValueError, TypeError, AttributeError, UnicodeError):
-        return "", ""
+        pass
     text = text.casefold()
     if "no capacity available" in text:
         reason = "服务端容量不足"
@@ -469,11 +472,17 @@ def fetch_fx_history(bounds):
 def cached_fx_history(bounds):
     cache = read_fx_cache()
     saved = cache.get("rates")
-    if list(bounds) == cache.get("range") and isinstance(saved, dict) and saved:
-        return {day: rate for day, rate in saved.items() if type(rate) in (int, float) and 0 < rate < 100}
     latest = cache.get("latest")
     rate = latest.get("rate") if isinstance(latest, dict) else None
-    return {bounds[0]: rate if type(rate) in (int, float) and 0 < rate < 100 else FALLBACK_FX}
+    fallback = rate if type(rate) in (int, float) and 0 < rate < 100 else FALLBACK_FX
+    dates = day_keys(*bounds)
+    rates = {}
+    for day in dates:
+        recorded = saved.get(day) if isinstance(saved, dict) else None
+        if type(recorded) in (int, float) and 0 < recorded < 100:
+            fallback = recorded
+        rates[day] = fallback
+    return rates
 
 
 def count_tokens(row):
@@ -744,11 +753,22 @@ def report_options(filters, snapshot, app_data=APP_DATA):
     period = quota_period(snapshot, filters.get("quota_group", ""), window, app_data) if window in ("5h", "weekly") else None
     if window and period is None:
         raise ValueError("当前额度组尚无有效的重置时间，请切换日期范围")
+    origin = filters.get("request_origin", "")
+    bucket = filters.get("request_bucket", "")
+    group = json.loads(filters.get("request_group") or "[]")
+    if origin not in ("", "health", "usage") or (origin and (
+        not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?: \d{2}:00)?", bucket)
+        or not isinstance(group, list) or len(group) > 200
+        or not all(isinstance(name, str) and len(name) <= 200 for name in group)
+    )):
+        raise ValueError("调用明细的热力图筛选无效")
     return {"project": filters.get("project", ""), "period": period, "quota": snapshot,
             "comparison_view": filters.get("comparison_view") in (True, "1"),
+            "sessions_view": filters.get("sessions_view") in (True, "1"),
             "request_view": filters.get("request_view") in (True, "1"),
             "request_model": filters.get("request_model", ""), "request_status": filters.get("request_status", ""),
             "request_page": int(filters.get("request_page") or 0),
+            "request_origin": origin, "request_bucket": bucket, "request_group": group if origin else (),
             "quota_view": filters.get("quota_view") in (True, "1")}
 
 
@@ -778,11 +798,27 @@ def quota_dashboard(rows, snapshot, catalog, app_data):
     return result
 
 
-def request_diagnostics(rows, errors, prices, app_data, names, titles, model, status, page):
+def request_diagnostics(rows, errors, prices, app_data, names, titles, model, status, page,
+                        *, origin="", bucket="", group=(), billed=False):
     records, previous, checkpoints = [], {}, {}
+    models = set()
     by_step = {(item["id"], step): index for index, item in enumerate(errors) for step in item["_steps"]}
     by_message = {item["_message"]: index for index, item in enumerate(errors) if item["_message"]}
     matched_errors = set()
+    usage_drill = origin == "usage"
+    hourly = len(bucket) > 10
+    group = set(group)
+
+    def accepts(row, name, kind):
+        if bucket:
+            row_bucket = row.get("billed_time", row["time"])[:10] if billed and usage_drill else heatmap_key(row, hourly)
+            if row_bucket != bucket or (group and name not in group):
+                return False
+        models.add(name)
+        if status and status != kind:
+            return False
+        return not model or model == name
+
     for row in rows:
         model_name = names(row)
         phase = prices.route_phase(row)
@@ -793,8 +829,12 @@ def request_diagnostics(rows, errors, prices, app_data, names, titles, model, st
         if error is None:
             previous[key] = row
         else:
-            matched_errors.add(error)
             previous.pop(key, None)
+            if error in matched_errors and not usage_drill:
+                continue
+            matched_errors.add(error)
+            if not usage_drill:
+                model_name = names(errors[error]) or "模型未知"
         current = row["cached"] + row["uncached"] + row["written"]
         if kind == "success" and prior and prior["cached"] >= 4000:
             total = prior["cached"] + prior["uncached"] + prior["written"]
@@ -811,24 +851,51 @@ def request_diagnostics(rows, errors, prices, app_data, names, titles, model, st
                 steps = checkpoints[row["id"]]
                 if steps is not None and bisect_right(steps, prior["step"]) == bisect_right(steps, row["step"]):
                     kind = "cache"
-        if (not model or model == model_name) and (not status or status == kind):
-            record = {k: row[k] for k in ("id", "time", "label", "uncached", "cached", "written", "output", "seconds", "ttft", "usd")}
-            diagnostic = errors[error] if error is not None else {}
-            records.append(record | {"phase": phase, "status": kind, "model": model_name,
+        diagnostic = errors[error] if error is not None else {}
+        record_source = diagnostic if diagnostic and not usage_drill else row
+        if accepts(record_source, model_name, kind):
+            record = {k: row[k] for k in ("id", "time", "label", "uncached", "cached", "written", "output", "seconds", "ttft", "usd", "cny")}
+            label = (diagnostic.get("label") or model_name) if diagnostic and not usage_drill else record["label"]
+            records.append(record | {"phase": phase, "status": kind, "model": model_name, "label": label,
+                                     "time": record_source["time"], "id": record_source["id"],
                                      "source": diagnostic.get("source"), "reason": diagnostic.get("reason"),
                                      "recorded_model": row["model"],
                                      "billing_model": prices.model(row) if row["usd"] is not None else None})
-    if not status or status == "error":
-        records.extend({"id": item["id"], "time": item["time"], "label": item.get("label") or "模型未知",
-                        "source": item.get("source"), "reason": item.get("reason"),
-                        "status": "error"} for index, item in enumerate(errors)
-                       if index not in matched_errors and (not model or names(item) == model))
+    for index, item in enumerate(errors if not usage_drill else ()):
+        name = names(item) or "模型未知"
+        if index not in matched_errors and accepts(item, name, "error"):
+            records.append({"id": item["id"], "time": item["time"], "label": item.get("label") or name,
+                            "source": item.get("source"), "reason": item.get("reason"),
+                            "status": "error", "model": name})
+    contributors = []
+    if usage_drill:
+        sessions = defaultdict(list)
+        for row in records:
+            sessions[row["id"]].append(row)
+        for cid, items in sessions.items():
+            costs = [row["usd"] for row in items if row["usd"] is not None]
+            contributors.append({"id": cid, "title": titles.get(cid) or cid[:8], "calls": len(items),
+                                 "tokens": sum(map(count_tokens, items)), "usd": math.fsum(costs) if costs else None})
     records.sort(key=lambda row: row["time"], reverse=True)
+    export_days = {}
+    for row in records:
+        stamp = bucket if bucket else row["time"][:10]
+        entry = export_days.setdefault(stamp, {"day": stamp, "calls": 0, "errors": 0, "total": 0,
+                                                "usd": None, "cny": None, "unpriced": 0})
+        entry["calls"] += 1
+        entry["errors"] += row["status"] == "error"
+        if "uncached" in row:
+            entry["total"] += count_tokens(row)
+            entry["unpriced"] += row["usd"] is None
+            for key in ("usd", "cny"):
+                if row[key] is not None:
+                    entry[key] = (entry[key] or 0) + row[key]
     offset = min(max(0, page) * 60, max(0, (len(records) - 1) // 60 * 60))
     result = records[offset:offset + 60]
     for row in result:
         row["session_title"] = titles.get(row["id"]) or row["id"][:8]
-    return {"rows": result, "total": len(records), "page": offset // 60, "page_size": 60}
+    return {"rows": result, "total": len(records), "page": offset // 60, "page_size": 60, "models": sorted(models),
+            "contributors": contributors, "export_days": sorted(export_days.values(), key=lambda row: row["day"])}
 
 
 def encode_history_bytes(value):
@@ -1016,7 +1083,7 @@ class Usage:
     def report(self, start="", end="", conversation="", convert=False, only=False, catalog=None,
                hours=0, day=False, *, health=False, health_window="", project="", period=None, quota=None,
                request_view=False, request_model="", request_status="", request_page=0, quota_view=False,
-               comparison_view=False):
+               comparison_view=False, sessions_view=False, request_origin="", request_bucket="", request_group=()):
         start = date.fromisoformat(start).isoformat() if start else ""
         end = date.fromisoformat(end).isoformat() if end else ""
         if start and end and start > end:
@@ -1051,8 +1118,12 @@ class Usage:
             return not project or by_project_id.get(row["id"], "unassigned") == project
 
         selected = conversation or next((row["id"] for row in reversed(rows) if matches_project(row)), "")
-        pool_map = quotas_by_model((quota or {}).get("groups", []),
-                                   {row["label"] for row in rows}, catalog) if period else {}
+        pool_map = {}
+        if period:
+            labels = {row["label"] for row in rows}
+            if health:
+                labels.update(error["label"] for error in error_data[0] if error["label"])
+            pool_map = quotas_by_model((quota or {}).get("groups", []), labels, catalog)
 
         def in_cycle(row):
             return (period["start"] <= row.get("billed_time", row["time"]) < period["end"]
@@ -1110,6 +1181,27 @@ class Usage:
                 "cny": summary["cny"], "unpriced": summary["unpriced"],
             })
         sessions.sort(key=lambda item: item["updated"], reverse=True)
+        scoped_errors = [item for item in (error_data[0] if health else [])
+                         if included(item) and matches_project(item)] if request_view or sessions_view else []
+        session_usage = None
+        if sessions_view:
+            groups = defaultdict(list)
+            error_counts = defaultdict(int)
+            for item in scoped_errors:
+                error_counts[item["id"]] += 1
+            for row in filtered:
+                groups[row["id"]].append(row)
+            by_id = {item["id"]: item for item in sessions}
+            session_usage = []
+            for cid in groups.keys() | error_counts.keys():
+                items = groups[cid]
+                item = by_id.get(cid, {"id": cid, "title": titles.get(cid) or cid[:8], "updated": "",
+                                       "compactions": self.compactions.get(cid, 0)})
+                times = [row["seconds"] for row in items if row["seconds"]
+                         and row.get("recorded_phase") not in ("checkpoint", "compaction")]
+                session_usage.append({**item, **aggregate(items), "model_seconds": sum(times) if times else None,
+                                      "errors": error_counts[cid]})
+            session_usage.sort(key=lambda item: (item["updated"], item["id"]), reverse=True)
         session_rows = by_session.get(selected, [])
         latest = None
         if session_rows:
@@ -1131,6 +1223,7 @@ class Usage:
                 hourly_rows.append({"day": key, "hour": moment.strftime("%H:00"),
                                     **aggregate(hourly.get(key) or [])})
         health_data = None
+        request_rows, request_errors = filtered, scoped_errors
         if health:
             if health_window in ("24h", "month"):
                 low, high, buckets = health_period(moment_now, health_window)
@@ -1139,23 +1232,31 @@ class Usage:
                     return (low[:19] <= row["time"][:19] <= high[:19] and matches_project(row)
                             and (not only or row["id"] == selected))
 
+                health_rows = [row for row in rows if in_health_window(row)]
                 health_data = call_health(
-                    [row for row in rows if in_health_window(row)], error_data[0], buckets, health_window == "24h",
+                    health_rows, error_data[0], buckets, health_window == "24h",
                     in_health_window, name_of, model_order,
                 )
                 health_data.update(window=health_window, buckets=buckets)
+                if request_origin == "health":
+                    request_rows = health_rows
+                    request_errors = [error for error in error_data[0] if in_health_window(error)]
             elif health_window == "all":
                 def in_health_session(row):
                     return matches_project(row) and (not only or row["id"] == selected)
 
+                health_rows = [row for row in rows if in_health_session(row)]
                 health_data = call_health(
-                    [row for row in rows if in_health_session(row)], error_data[0], [], False,
+                    health_rows, error_data[0], [], False,
                     in_health_session, name_of, model_order,
                 )
                 health_buckets = health_data["buckets"]
                 if health_buckets:
                     health_data["buckets"] = day_keys(health_buckets[0], health_buckets[-1])
                 health_data["window"] = health_window
+                if request_origin == "health":
+                    request_rows = health_rows
+                    request_errors = [error for error in error_data[0] if in_health_session(error)]
             else:
                 buckets = [row["day"] for row in hourly_rows] if hours else [stamp for stamp, _ in daily_filled]
                 health_data = call_health(filtered, error_data[0], buckets, bool(hours),
@@ -1177,10 +1278,11 @@ class Usage:
                 [{"model": key, **aggregate(group)} for key, group in by_model.items()],
                 key=lambda item: item["total"], reverse=True,
             )
-        requests = request_diagnostics(filtered, [item for item in (error_data[0] if health else [])
-                                                  if included(item) and matches_project(item)],
+        requests = request_diagnostics(request_rows, request_errors,
                                        prices, self.app_data, name_of if health else lambda row: row["label"],
-                                       titles, request_model, request_status, request_page) if request_view else None
+                                       titles, request_model, request_status, request_page,
+                                       origin=request_origin, bucket=request_bucket, group=request_group,
+                                       billed=bool(period)) if request_view else None
         projects = [{"id": key, "name": project_names.get(key, "未归属项目"),
                      **aggregate(project_rows.get(key, []))} for key in project_names.keys() | project_rows.keys()]
         projects.sort(key=lambda entry: (-entry["total"], entry["name"], entry["id"]))
@@ -1195,7 +1297,8 @@ class Usage:
             "granularity": "hour" if hours else "day", "hours": hours, "day_mode": bool(day),
             "hourly": hourly_rows,
             "calendar": [{"day": day, **aggregate(group)} for day, group in calendar.items()],
-            "sessions": sessions, "selected": selected, "all": aggregate(filtered), "project": project,
+            "sessions": sessions, "session_usage": session_usage, "selected": selected,
+            "all": aggregate(filtered), "project": project,
             "projects": projects, "period": period, "requests": requests,
             "quota_detail": quota_dashboard(rows, quota, catalog, self.app_data) if quota_view else None,
             "session": {**aggregate(session_rows), "compactions": self.compactions.get(selected, 0)},

@@ -1,5 +1,5 @@
 (() => {
-const VERSION = 53;
+const VERSION = 57;
 function createDashboard(root, load, initialConversation) {
 const $ = id => root.querySelector("#" + id);
 const NS = "http://www.w3.org/2000/svg";
@@ -7,6 +7,7 @@ const whole = new Intl.NumberFormat("zh-CN");
 const precise = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2, minimumFractionDigits: 2});
 const smallMoney = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 6, minimumFractionDigits: 2});
 const compact = new Intl.NumberFormat("en", {notation: "compact", maximumFractionDigits: 1});
+const desktop = window.__agyUsageStatus;
 const localDate = new Intl.DateTimeFormat("sv-SE", {timeZone: "Asia/Shanghai"});
 const localTime = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
@@ -25,16 +26,22 @@ let wanted = initialConversation || "";
 let follow = !wanted;
 let loading = false;
 let pending = false;
+let pendingRefresh = false;
 let disposed = false;
 let metric = "total";
 let chartMode = "heat";
 let view = "daily";
 let lastReport = null;
+let lastExportScope = {};
 let windowHours = 0;
 let windowDay = false;
 let healthWindow = "24h";
 let cycleActive = false;
+let activeRange = "all";
+let appliedDates = ["", ""];
 let requestPage = 0;
+let requestScope = null;
+const comparedSessions = new Set();
 const heatmaps = Object.fromEntries(["health", "usage-heat"].map(prefix =>
   [prefix, {page: 0, selected: new Set(), signature: "", choices: ""}]));
 const healthName = label => label || "未归属错误";
@@ -201,7 +208,7 @@ function drawHeatmap(prefix) {
   let buckets = data?.buckets || [];
   const models = data?.models || [];
   const hourly = data?.window === "24h" || data?.granularity === "hour";
-  if (!health && !hourly && buckets.length && buckets.length < 365 && !cycleActive && !$("start").value && !$("end").value) {
+  if (!health && !hourly && buckets.length && buckets.length < 365 && activeRange === "all") {
     const last = Date.parse(localDate.format(new Date()) + "T00:00:00Z");
     const first = Date.parse(buckets[0] + "T00:00:00Z");
     const day = 86400000;
@@ -246,8 +253,24 @@ function drawHeatmap(prefix) {
     const name = health ? healthName(row.label) : "用量";
     button.type = "button";
     button.dataset.healthCell = name + "|" + column;
-    button.setAttribute("aria-label", name + " · " + detail);
-    attachHeatTip(button, detail);
+    button.setAttribute("aria-label", name + " · " + detail + " · 查看调用");
+    attachHeatTip(button, detail + " · 点击查看调用");
+    button.addEventListener("click", () => {
+      const selected = health ? [healthName(row.label)] : [...state.selected];
+      const group = selected.map(label => label === healthName("") ? "模型未知" : label);
+      requestScope = {origin:health ? "health" : "usage", column, group, metric:heatMetric};
+      const model = $("request-model");
+      const value = group.length === 1 ? group[0] : "";
+      if (value && ![...model.options].some(option => option.value === value)) model.add(new Option(value, value));
+      model.value = value;
+      $("request-status").value = health && point.errors ? "error" : "";
+      requestPage = 0;
+      hideHeatTip();
+      setView("recent");
+      renderTable({...lastReport, requests:null});
+      $("tab-recent").focus();
+      update();
+    });
     if (button.dataset.healthCell === active) nextFocus = button;
     return button;
   }
@@ -572,6 +595,41 @@ function drawComparison(report) {
     + "。速率与延时来自筛选范围内同一型号的调用。任务难度按思考档位建议，质量需结合实际任务判断。";
 }
 
+function conversationCell(item, title) {
+  if (!desktop?.openUsageConversation) return title;
+  const button = element("button", title, "table-action");
+  button.type = "button";
+  button.addEventListener("click", () => {
+    desktop.dismiss?.();
+    desktop.openUsageConversation(item.id);
+  });
+  return button;
+}
+
+function renderSessionComparison(sessions) {
+  const options = new Map(sessions.map(item => [item.id, item]));
+  for (const id of comparedSessions) if (!options.has(id)) comparedSessions.delete(id);
+  const chosen = [...comparedSessions].map(id => options.get(id));
+  $("comparison-status").textContent = chosen.length === 2
+    ? "会话对比 · 当前筛选范围"
+    : `勾选两个会话对比 · 已选 ${chosen.length}/2`;
+  $("comparison-clear").hidden = !chosen.length;
+  const result = $("comparison-result");
+  result.hidden = chosen.length < 2;
+  if (result.hidden) {
+    result.replaceChildren();
+    return;
+  }
+  const elapsed = seconds => seconds == null ? "—" : seconds < 60 ? precise.format(seconds) + " 秒"
+    : Math.floor(seconds / 3600) + " 时 " + Math.floor(seconds / 60) % 60 + " 分 " + Math.floor(seconds) % 60 + " 秒";
+  const rows = [
+    ["模型累计生成", "model_seconds", elapsed], ["调用", "calls", num], ["Token", "total", num],
+    ["API 参考费用", "usd", usd], ["缓存命中", "hit", pct], ["调用异常", "errors", num]
+  ];
+  result.replaceChildren(table(["指标", ...chosen.map(item => item.title)], rows.map(([label, key, format]) =>
+    [label, ...chosen.map(item => format(item[key]))]), ""));
+}
+
 function renderTable(report, rows) {
   rows = rows || seriesOf(report);
   const area = $(view === "daily" ? "daily-area" : "table-area");
@@ -579,6 +637,8 @@ function renderTable(report, rows) {
   $("detail-panel").classList.toggle("quota-panel", view === "quota");
   $("project-sort-field").hidden = view !== "projects";
   $("request-filters").hidden = view !== "recent";
+  $("usage-contributors").hidden = true;
+  $("session-comparison").hidden = view !== "sessions";
   $("gemini-compare").hidden = view !== "models";
   if (view === "projects") {
     note.textContent = "点击项目查看其用量与会话。";
@@ -613,15 +673,28 @@ function renderTable(report, rows) {
   if (view === "recent") {
     note.textContent = "同会话、实际模型和阶段的短间隔缓存骤降标为疑似异常，已排除记录中的上下文压缩。";
     const query = report.requests;
+    $("request-scope").hidden = !requestScope;
+    $("request-scope-label").textContent = requestScope
+      ? `${requestScope.column} · ${requestScope.origin === "health" ? "健康热力图" : "用量热力图"}`
+        + (requestScope.group.length > 1 ? ` · ${requestScope.group.length} 个模型` : "") : "";
     if (!query) {
       area.replaceChildren(element("p", "正在读取调用明细…", "empty"));
       return;
     }
     const model = $("request-model");
     const selected = model.value;
-    setOptions(model, [["全部模型", ""], ...[...new Set([...report.models.map(x => x.model),
-      ...report.health.models.map(x => x.label).filter(Boolean), selected].filter(Boolean))].map(name => [name, name])]);
+    setOptions(model, [["全部模型", ""], ...[...new Set([...query.models, selected].filter(Boolean))].map(name => [name, name])]);
     model.value = selected;
+    if (requestScope?.origin === "usage" && query.contributors.length) {
+      const section = $("usage-contributors");
+      const key = {total:"tokens", usd:"usd", calls:"calls"}[requestScope.metric];
+      const top = query.contributors.toSorted((a, b) => (b[key] ?? -1) - (a[key] ?? -1)).slice(0, 5);
+      const scroll = element("div", null, "scroll");
+      scroll.append(table(["会话", "调用", "Token", "API 参考费用"],
+        top.map(item => [conversationCell(item, item.title), num(item.calls), num(item.tokens), usd(item.usd)]), ""));
+      section.replaceChildren(element("h3", "该时段用量最高的会话"), scroll);
+      section.hidden = false;
+    }
     const pages = Math.max(1, Math.ceil(query.total / query.page_size));
     requestPage = query.page;
     $("request-page").textContent = `${query.page + 1} / ${pages} 页 · ${num(query.total)} 条`;
@@ -633,7 +706,7 @@ function renderTable(report, rows) {
         const model = element("span", row.label);
         if (row.recorded_model) model.title = row.recorded_model;
         if (row.source) model.append(element("small", row.source, "error-source"));
-        return [stamp(row.time), row.session_title, model, row.billing_model || "—",
+        return [stamp(row.time), conversationCell(row, row.session_title), model, row.billing_model || "—",
         {planning:"规划", implementing:"执行", compaction:"上下文压缩", checkpoint:"检查点"}[row.phase] || "—",
         row.status === "success" ? "完成" : element("span", row.status === "cache" ? "疑似掉缓存" : row.reason || "调用异常", "tag warn"),
         num(row.uncached), num(row.cached), num(row.written), num(row.output), row.ttft == null ? "—" : precise.format(row.ttft) + " 秒",
@@ -642,12 +715,44 @@ function renderTable(report, rows) {
     return;
   }
   if (view === "sessions") {
-    note.textContent = "压缩 = 该会话发生过的上下文压缩（checkpoint）次数。";
+    note.textContent = "点击会话查看所选范围内的用量。压缩次数为会话累计值。";
+    if (!report.session_usage) {
+      renderSessionComparison([]);
+      area.replaceChildren(element("p", "正在读取会话用量…", "empty"));
+      return;
+    }
+    renderSessionComparison(report.session_usage);
     area.replaceChildren(table(
-      ["会话", "调用", "Token", "压缩", "参考费用", "人民币"],
-      report.sessions.filter(item => !report.project || item.project === report.project).map(item => [
-        item.title, num(item.calls), num(item.total), num(item.compactions ?? 0), usd(item.usd), cny(item.cny)
-      ]), "还没有读到会话记录"));
+      ["对比", "会话", "调用", "Token", "累计压缩", "参考费用", "人民币"],
+      report.session_usage.map(item => {
+        const check = element("input", null, "comparison-select");
+        check.type = "checkbox";
+        check.value = item.id;
+        check.setAttribute("aria-label", "对比 " + item.title);
+        check.checked = comparedSessions.has(item.id);
+        check.disabled = comparedSessions.size === 2 && !check.checked;
+        check.addEventListener("change", () => {
+          if (check.checked) comparedSessions.add(item.id);
+          else comparedSessions.delete(item.id);
+          for (const control of area.querySelectorAll(".comparison-select")) {
+            control.disabled = comparedSessions.size === 2 && !control.checked;
+          }
+          renderSessionComparison(report.session_usage);
+        });
+        const button = element("button", item.title, "table-action");
+        button.type = "button";
+        button.addEventListener("click", () => {
+          $("only").checked = true;
+          wanted = item.id;
+          follow = false;
+          requestPage = 0;
+          heatmaps["usage-heat"].page = heatmaps.health.page = 0;
+          setView("daily");
+          $("tab-daily").focus();
+          update();
+        });
+        return [check, button, num(item.calls), num(item.total), num(item.compactions ?? 0), usd(item.usd), cny(item.cny)];
+      }), "当前筛选没有会话用量"));
     return;
   }
   if (view === "quota") {
@@ -761,38 +866,57 @@ function draw(report) {
 }
 
 function dashboardFilters() {
-  return {start: $("start").value, end: $("end").value, conversation: follow ? "" : wanted,
+  return {start: appliedDates[0], end: appliedDates[1], conversation: follow ? "" : wanted,
     only: $("only").checked, hours: windowHours, day: windowDay, health_window: healthWindow,
     project: $("project").value, cycle: cycleActive ? $("cycle").value : "", quota_group: cycleActive ? $("quota-group").value : "",
-    comparison_view: view === "models", request_view: view === "recent", quota_view: view === "quota", request_model: view === "recent" ? $("request-model").value : "",
-    request_status: view === "recent" ? $("request-status").value : "", request_page: view === "recent" ? requestPage : 0};
+    comparison_view: view === "models", sessions_view: view === "sessions",
+    request_view: view === "recent", quota_view: view === "quota", request_model: view === "recent" ? $("request-model").value : "",
+    request_status: view === "recent" ? $("request-status").value : "", request_page: view === "recent" ? requestPage : 0,
+    request_origin: view === "recent" ? requestScope?.origin || "" : "",
+    request_bucket: view === "recent" ? requestScope?.column || "" : "",
+    request_group: view === "recent" && requestScope ? JSON.stringify(requestScope.group) : ""};
 }
 
-async function update(showStatus = true) {
+function setStatus(text, visible = false) {
+  $("state").textContent = text;
+  $("filter-status").textContent = visible ? text : "";
+}
+
+function exportScope() {
+  const {request_page, comparison_view, sessions_view, quota_view, request_view, request_model,
+    request_status, request_origin, request_bucket, request_group, ...filters} = dashboardFilters();
+  return {summary:JSON.stringify(filters), calls:JSON.stringify([request_model, request_status, request_origin, request_bucket, request_group])};
+}
+
+async function update(showStatus = true, force = false) {
   if (loading) {
     pending ||= showStatus;
+    pendingRefresh ||= force;
     return;
   }
   loading = true;
-  if (showStatus) $("state").textContent = "正在读取…";
+  if (showStatus) setStatus("正在读取…", true);
   const filters = dashboardFilters();
   const current = () => !disposed && JSON.stringify(filters) === JSON.stringify(dashboardFilters());
   try {
     const result = await load(filters, lastReport ? null : cached => {
       if (!current()) return;
       draw(cached);
-      $("state").textContent = "正在刷新…";
-    });
+      setStatus("正在刷新…", true);
+    }, force);
     if (!current()) return;
     draw(result);
-    $("state").textContent = "更新于 " + stamp(new Date().toISOString());
+    lastExportScope = exportScope();
+    setStatus("更新于 " + stamp(new Date().toISOString()));
   } catch (error) {
-    if (current()) $("state").textContent = (lastReport ? "刷新失败 · " : "读取失败 · ") + error.message;
+    if (current()) setStatus((lastReport ? "刷新失败 · " : "读取失败 · ") + error.message, true);
   } finally {
     loading = false;
-    if (pending && !disposed) {
+    if ((pending || pendingRefresh) && !disposed) {
+      const refresh = pendingRefresh;
       pending = false;
-      update();
+      pendingRefresh = false;
+      update(true, refresh);
     }
   }
 }
@@ -800,6 +924,7 @@ async function update(showStatus = true) {
 function selectProject() {
   follow = true;
   wanted = "";
+  $("only").checked = false;
   requestPage = 0;
   heatmaps["usage-heat"].page = heatmaps.health.page = 0;
   update();
@@ -810,6 +935,24 @@ for (const field of [$("request-model"), $("request-status"), $("quota-group"), 
 }
 $("request-back").addEventListener("click", () => { requestPage -= 1; update(); });
 $("request-next").addEventListener("click", () => { requestPage += 1; update(); });
+$("request-clear-scope").addEventListener("click", () => {
+  requestScope = null;
+  requestPage = 0;
+  $("request-model").value = "";
+  $("request-status").value = "";
+  $("request-scope").hidden = true;
+  $("usage-contributors").hidden = true;
+  $("request-model").focus();
+  update();
+});
+$("comparison-clear").addEventListener("click", () => {
+  comparedSessions.clear();
+  for (const control of $("table-area").querySelectorAll(".comparison-select")) {
+    control.checked = control.disabled = false;
+  }
+  renderSessionComparison(lastReport?.session_usage || []);
+  $("table-area").querySelector(".comparison-select")?.focus();
+});
 
 $("session-search").addEventListener("input", () => { if (lastReport) drawSessions(lastReport); });
 $("session-filters").addEventListener("toggle", event => {
@@ -827,10 +970,17 @@ $("session").addEventListener("change", event => {
   update();
 });
 $("filter").addEventListener("click", () => {
-  heatmaps["usage-heat"].page = 0;
+  const start = $("start").value;
+  const end = $("end").value;
+  if ((!start && !end) || (start && end && start > end)) {
+    setStatus(start || end ? "开始日期晚于结束日期" : "请选择至少一个日期", true);
+    return;
+  }
+  appliedDates = [start, end];
+  applyRange("custom");
   update();
 });
-$("refresh").addEventListener("click", () => update());
+$("refresh").addEventListener("click", () => update(true, true));
 const releaseCheck = $("update-check");
 const installer = $("update-install");
 let updateVersion;
@@ -889,6 +1039,7 @@ root.querySelectorAll("[data-health-window]").forEach(button => button.addEventL
 }));
 root.querySelectorAll("[data-metric]").forEach(button => button.addEventListener("click", () => {
   metric = button.dataset.metric;
+  if (desktop?.display.remember) desktop.setDisplay({metric});
   root.querySelectorAll("[data-metric]").forEach(control =>
     control.setAttribute("aria-pressed", String(control === button)));
   drawUsageChart();
@@ -896,13 +1047,16 @@ root.querySelectorAll("[data-metric]").forEach(button => button.addEventListener
 }));
 root.querySelectorAll("[data-chart-mode]").forEach(button => button.addEventListener("click", () => {
   chartMode = button.dataset.chartMode;
+  if (desktop?.display.remember) desktop.setDisplay({chart:chartMode});
   root.querySelectorAll("[data-chart-mode]").forEach(control =>
     control.setAttribute("aria-pressed", String(control === button)));
   drawUsageChart();
 }));
 const viewTabs = [...root.querySelectorAll("[data-view]")];
 function setView(next) {
+  const changed = view !== next;
   view = next;
+  if (changed && desktop?.display.remember && desktop.display.view !== view) desktop.setDisplay({view});
   const active = viewTabs.find(control => control.dataset.view === view);
   for (const control of viewTabs) {
     control.setAttribute("aria-selected", String(control === active));
@@ -919,7 +1073,7 @@ viewTabs.forEach(button => button.addEventListener("click", () => {
   setView(button.dataset.view);
   if (lastReport && view === "daily") draw(lastReport);
   else if (lastReport) renderTable(lastReport);
-  if (view === "recent" || view === "quota" || view === "models" || loading) update();
+  if (["recent", "quota", "models", "sessions"].includes(view) || loading) update();
 }));
 $("views").addEventListener("keydown", event => {
   const i = viewTabs.indexOf(event.target);
@@ -940,15 +1094,22 @@ $("project-sort").addEventListener("change", () => { if (lastReport) renderTable
 $("gemini-task").addEventListener("change", () => { if (lastReport) drawComparison(lastReport); });
 function chooseRange() {
   const range = $("date-range").value;
+  $("custom-range").hidden = range !== "custom";
+  if (range === "custom") {
+    [$("start").value, $("end").value] = appliedDates;
+    return;
+  }
+  applyRange(range);
+  setDateBounds(range);
+  update();
+}
+function applyRange(range) {
+  activeRange = range;
   cycleActive = range === "cycle";
   $("quota-controls").hidden = !cycleActive;
-  $("custom-range").hidden = range !== "custom";
   requestPage = heatmaps["usage-heat"].page = 0;
   windowDay = range === "today";
   windowHours = windowDay || range === "24h" ? 24 : 0;
-  if (range === "custom") return;
-  setDateBounds(range);
-  update();
 }
 function setDateBounds(range) {
   if (range === "custom") return;
@@ -961,30 +1122,263 @@ function setDateBounds(range) {
     first.setUTCMonth(first.getUTCMonth() - 1, 1);
   } else if (Number(range) > 0) first.setUTCDate(first.getUTCDate() - Number(range) + 1);
   else {
-    $("start").value = $("end").value = "";
+    appliedDates = ["", ""];
     return;
   }
-  $("start").value = first.toISOString().slice(0, 10);
-  $("end").value = end.toISOString().slice(0, 10);
+  appliedDates = [first.toISOString().slice(0, 10), end.toISOString().slice(0, 10)];
 }
 $("date-range").addEventListener("change", chooseRange);
+
+function currentPreset() {
+  const filters = dashboardFilters();
+  return {range:activeRange, start:filters.start, end:filters.end, project:filters.project, conversation:filters.conversation,
+    only:filters.only, view, metric, chart:chartMode, health:healthWindow, cycle:filters.cycle, quota:filters.quota_group,
+    model:filters.request_model, status:filters.request_status,
+    usageModels:[...heatmaps["usage-heat"].selected], healthModels:[...heatmaps.health.selected]};
+}
+
+function selectValue(select, value) {
+  if (![...select.options].some(option => option.value === value && !option.disabled)) return false;
+  select.value = value;
+  return true;
+}
+
+function applyPreset(preset) {
+  const project = $("project");
+  const has = (select, value) => [...select.options].some(option => option.value === value && !option.disabled);
+  if (!has(project, preset.project || "")) return "预设中的项目暂不可用";
+  if (!has($("date-range"), preset.range)) return "预设中的时间范围暂不可用";
+  if (preset.range === "cycle" && !has($("quota-group"), preset.quota)) return "预设中的额度组暂不可用";
+  project.value = preset.project || "";
+  $("date-range").value = preset.range;
+  if (preset.range === "cycle") $("quota-group").value = preset.quota;
+  selectValue($("cycle"), preset.cycle);
+  $("custom-range").hidden = preset.range !== "custom";
+  applyRange(preset.range);
+  if (activeRange === "custom") {
+    appliedDates = [preset.start || "", preset.end || ""];
+    [$("start").value, $("end").value] = appliedDates;
+  } else setDateBounds(activeRange);
+  wanted = preset.conversation || "";
+  follow = !wanted;
+  $("only").checked = Boolean(preset.only);
+  requestScope = null;
+  requestPage = 0;
+  const model = $("request-model");
+  if (preset.model && ![...model.options].some(option => option.value === preset.model)) model.add(new Option(preset.model, preset.model));
+  model.value = preset.model || "";
+  selectValue($("request-status"), preset.status || "");
+  const chartButton = [...root.querySelectorAll("[data-chart-mode]")].find(button => button.dataset.chartMode === preset.chart);
+  const metricButton = [...root.querySelectorAll("[data-metric]")].find(button => button.dataset.metric === preset.metric);
+  chartButton?.click();
+  metricButton?.click();
+  if (["24h", "month", "all"].includes(preset.health)) healthWindow = preset.health;
+  heatmaps["usage-heat"].selected = new Set(preset.usageModels || []);
+  heatmaps.health.selected = new Set(preset.healthModels || []);
+  heatmaps.health.page = heatmaps["usage-heat"].page = 0;
+  for (const control of root.querySelectorAll("[data-health-window]")) {
+    control.setAttribute("aria-pressed", String(control.dataset.healthWindow === healthWindow));
+  }
+  const tab = viewTabs.find(button => button.dataset.view === preset.view);
+  setView(tab?.dataset.view || "daily");
+  $("preset-panel").hidePopover();
+  $("preset-trigger").focus();
+  update();
+}
+
+if (desktop?.sendLocalAction) {
+  const list = $("preset-list");
+  const panel = $("preset-panel");
+  const input = $("preset-name");
+  const message = $("preset-status");
+  const save = $("preset-form").querySelector("button");
+  let busy = false;
+  $("preset-trigger").hidden = false;
+  function drawPresets(presets) {
+    list.replaceChildren(...Object.entries(presets).map(([name, preset]) => {
+      const row = element("div", null, "preset-row");
+      const use = element("button", name);
+      use.type = "button";
+      use.title = name;
+      use.addEventListener("click", () => { message.textContent = applyPreset(preset) || ""; });
+      const remove = element("button", "删除");
+      remove.type = "button";
+      remove.setAttribute("aria-label", "删除预设 " + name);
+      remove.addEventListener("click", () => managePreset({kind:"preset-delete", key:name}, "已删除预设"));
+      row.append(use, remove);
+      return row;
+    }));
+    if (!list.children.length) list.append(element("p", "还没有筛选预设", "dim"));
+  }
+  async function managePreset(fields, notice = "") {
+    if (busy) return;
+    busy = true;
+    save.disabled = true;
+    message.textContent = "";
+    try {
+      const result = await desktop.sendLocalAction("filter-presets", fields);
+      if (disposed) return;
+      if (result.error) message.textContent = result.error;
+      else {
+        drawPresets(result.presets);
+        if (fields.kind === "preset-save") input.value = "";
+        if (fields.kind === "preset-delete") input.focus();
+        message.textContent = notice;
+      }
+    } catch { message.textContent = "暂时无法读取筛选预设"; }
+    finally { busy = save.disabled = false; }
+  }
+  panel.addEventListener("toggle", event => {
+    if (event.newState === "open") managePreset({kind:"list"});
+  });
+  $("preset-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const name = input.value.trim();
+    if (!name) { input.focus(); return; }
+    managePreset({kind:"preset-save", key:name, filters:currentPreset()}, "已保存预设");
+  });
+}
+
+function makeExport() {
+  const scope = exportScope();
+  if (!lastReport || lastExportScope.summary !== scope.summary ||
+      view === "recent" && (!lastReport.requests || lastExportScope.calls !== scope.calls)) {
+    throw new Error("等当前筛选加载完成后再导出");
+  }
+  const report = lastReport;
+  const selected = view === "daily" && chartMode === "heat" ? heatmaps["usage-heat"].selected : new Set();
+  let dates = view === "recent" ? report.requests?.export_days : seriesOf(report);
+  if (selected.size) {
+    const models = report.usage_heatmap.models.filter(model => selected.has(model.label));
+    dates = dates.map(row => {
+      const points = models.map(model => model.cells[row.day]).filter(Boolean);
+      return {day:row.day, ...Object.fromEntries(["calls", "total", "usd", "cny", "unpriced"].map(key => {
+        const values = points.map(point => point[key]).filter(value => value != null);
+        return [key, values.length ? values.reduce((sum, value) => sum + value, 0) : null];
+      }))};
+    });
+  }
+  if (!dates?.some(row => row.calls)) throw new Error("当前筛选没有可导出的记录");
+  const quota = (report.quota?.groups || []).flatMap(group => group.buckets.map(bucket => ({
+    name:group.name, period:bucket.window === "weekly" ? "周额度" : "5 小时",
+    remaining:bucket.remaining, reset:bucket.reset
+  })));
+  const project = $("project").selectedOptions[0]?.textContent || "全部项目";
+  const session = $("only").checked ? report.sessions.find(item => item.id === report.selected)?.title || "所选会话" : "全部会话";
+  const filters = [project, session, ...selected];
+  if (report.period) filters.push(report.period.group + " · " + (report.period.window === "weekly" ? "周额度周期" : "5 小时周期"));
+  if (view === "recent") {
+    const model = $("request-model").value;
+    const status = $("request-status").selectedOptions[0]?.textContent;
+    if (model) filters.push(model);
+    if ($("request-status").value) filters.push(status);
+    if (requestScope?.group.length > 1) filters.push(requestScope.group.join("、"));
+  }
+  const range = [dates[0].day, dates.at(-1).day].filter((value, i, list) => i === 0 || value !== list[0]).join(" 至 ");
+  return {dates, quota, filters, range, readAt:report.quota?.read_at,
+    kind:view === "recent" ? "调用明细汇总" : "用量汇总"};
+}
+
+function csvField(value) {
+  if (value == null) return "";
+  if (typeof value === "number") return String(value);
+  let text = String(value);
+  if (/^\s*[-+=@\t\r\n]/.test(text)) text = "'" + text;
+  return '"' + text.replaceAll('"', '""') + '"';
+}
+
+const exportPanel = $("export-panel");
+exportPanel.addEventListener("toggle", event => {
+  if (event.newState === "open") $("export-status").textContent = "";
+});
+$("export-csv").addEventListener("click", () => {
+  try {
+    const data = makeExport();
+    const rows = [["记录类型", "北京时间", "筛选范围", "调用记录", "异常记录", "Token",
+      "API 参考费用 USD", "API 参考费用 CNY", "有用量但未计价", "额度组", "额度周期", "剩余额度", "额度重置时间"],
+    ...data.dates.map(row => [data.kind, row.day, data.filters.join(" · "), row.calls, row.errors, row.total,
+      row.usd, row.cny, row.unpriced]),
+    ...data.quota.map(item => ["订阅额度快照", stamp(data.readAt), "", "", "", "", "", "", "",
+      item.name, item.period, item.remaining == null ? "" : pct(item.remaining), stamp(item.reset)])];
+    const csv = rows.map(row => Array.from({length:rows[0].length}, (_, i) => csvField(row[i])).join(",")).join("\r\n");
+    const file = new Blob(["\uFEFF", csv], {type:"text/csv;charset=utf-8"});
+    const url = URL.createObjectURL(file);
+    const link = element("a");
+    link.href = url;
+    link.download = "Antigravity 用量 " + localDate.format(new Date()) + ".csv";
+    (root.body || root).append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    $("export-status").textContent = "已发起 CSV 下载";
+  } catch (error) { $("export-status").textContent = error.message; }
+});
+$("export-summary").addEventListener("click", async () => {
+  try {
+    const data = makeExport();
+    const sum = key => {
+      const values = data.dates.map(row => row[key]).filter(value => value != null);
+      return values.length ? values.reduce((a, b) => a + b, 0) : null;
+    };
+    const lines = [
+      "## Antigravity " + data.kind, "", "- 时间 " + data.range + "（北京时间）",
+      "- 范围 " + data.filters.join(" · "), "- 调用 " + num(sum("calls")) + " · Token " + num(sum("total")),
+      "- API 参考费用 " + usd(sum("usd")) + (sum("cny") == null ? "" : " · " + cny(sum("cny"))),
+    ];
+    if (sum("errors") != null) lines.push("- 异常记录 " + num(sum("errors")));
+    if (sum("unpriced")) lines.push("- 有用量但未计价 " + num(sum("unpriced")) + " 条");
+    if (data.quota.length) {
+      lines.push("", "### 订阅额度快照 · " + stamp(data.readAt), "",
+        ...data.quota.map(item => "- " + item.name + " · " + item.period + "剩余 " + pct(item.remaining)
+          + (item.reset ? " · " + stamp(item.reset) + " 重置" : "")));
+    }
+    await navigator.clipboard.writeText(lines.join("\n"));
+    $("export-status").textContent = "已复制摘要";
+  } catch (error) { $("export-status").textContent = error.message || "暂时无法复制摘要"; }
+});
+
+if (desktop?.setDisplay) {
+  const displayFields = [["composer-icons", "icons"], ["title-unread", "titleUnread"], ["remember-display", "remember"]];
+  $("composer-display-setting").hidden = $("title-unread-setting").hidden = false;
+  desktop.displayNotice = message => { $("display-notice").textContent = message; };
+  $("display-settings").addEventListener("toggle", event => {
+    if (event.newState === "open") {
+      for (const [id, key] of displayFields) $(id).checked = desktop.display[key];
+    }
+  });
+  for (const [id, key] of displayFields) $(id).addEventListener("change", () => {
+    const patch = {[key]: $(id).checked};
+    if (key === "remember" && patch.remember) Object.assign(patch, {view, metric, chart:chartMode});
+    desktop.setDisplay(patch);
+  });
+  if (desktop.display.remember) {
+    metric = desktop.display.metric;
+    chartMode = desktop.display.chart;
+    for (const control of root.querySelectorAll("[data-metric], [data-chart-mode]")) {
+      control.setAttribute("aria-pressed", String(control.dataset.metric === metric || control.dataset.chartMode === chartMode));
+    }
+    setView(desktop.display.view);
+  }
+} else $("display-trigger").hidden = true;
 update();
 const timer = setInterval(() => {
   if (!document.hidden) {
-    setDateBounds($("date-range").value);
+    setDateBounds(activeRange);
     update(false);
   }
 }, 15000);
-return {dispose() { disposed = true; clearInterval(timer); }};
+return {dispose() { disposed = true; clearInterval(timer); if (desktop) desktop.displayNotice = undefined; }};
 }
 
 if (window.__agyUsageStatus) {
   window.__agyUsageStatus.createDashboard = createDashboard;
   window.__agyUsageStatus.dashboardVersion = VERSION;
 } else if (document.getElementById("session")) {
-  createDashboard(document, async filters => {
+  createDashboard(document, async (filters, _, force) => {
     const query = new URLSearchParams({...filters, only: filters.only ? "1" : "0",
-      day: filters.day ? "1" : "0", comparison_view: filters.comparison_view ? "1" : "0", request_view: filters.request_view ? "1" : "0", quota_view: filters.quota_view ? "1" : "0", fx: "1"});
+      day: filters.day ? "1" : "0", comparison_view: filters.comparison_view ? "1" : "0",
+      sessions_view: filters.sessions_view ? "1" : "0", request_view: filters.request_view ? "1" : "0",
+      quota_view: filters.quota_view ? "1" : "0", refresh: force ? "1" : "0", fx: "1"});
     const response = await fetch("data?" + query);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);

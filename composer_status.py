@@ -45,7 +45,7 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 69
+BAR_VERSION = 74
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
 HTML = (WEB / "dashboard.html").read_text(encoding="utf-8").split("<body>", 1)[1].split("</body>", 1)[0]
 ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),
@@ -235,26 +235,55 @@ def recorded_executor_routes(db):
                         if end is not None and planner_id))
 
 
-def step_statistics(path):
+def step_statistics(path, usage_rows, prices):
     with readonly(path) as db:
         db.execute("BEGIN")
         inputs = db.execute("SELECT idx,metadata FROM steps WHERE step_type=14 ORDER BY idx").fetchall()
         raw_input = inputs[-1][1] if inputs else None
+        indexes = [idx for idx, _ in inputs]
+        turn_stats = [{"step": idx, "start": seconds(message(raw, (1,)), 1),
+                       "response": None, "tool_seconds": 0, "end": None} for idx, raw in inputs]
         checkpoints = checkpoint_indexes(db)
         checkpoint = checkpoints[-1] if checkpoints else None
         turns, steps, tool_time = 0, 0, 0
-        for kind, raw in db.execute("SELECT step_type,metadata FROM steps WHERE status=3"):
+        for idx, kind, raw in db.execute("SELECT idx,step_type,metadata FROM steps WHERE status=3 ORDER BY idx"):
             steps += 1
             turns += kind == 14
             metadata = message(raw, (1, 4, 8, 32))
+            position = bisect_right(indexes, idx) - 1
+            turn = turn_stats[position] if position >= 0 else None
+            ended = seconds(metadata, 8)
+            if turn is not None and kind == 15:
+                turn["response"] = idx
+                turn["end"] = ended or seconds(metadata, 1)
             if 4 in metadata:
                 started = seconds(metadata, 32) or seconds(metadata, 1)
-                ended = seconds(metadata, 8)
                 if started and ended and ended >= started:
                     tool_time += ended - started
+                    if turn is not None:
+                        turn["tool_seconds"] += ended - started
+        groups = [[] for _ in indexes]
+        for row in usage_rows:
+            position = bisect_right(indexes, row["step"]) - 1
+            if position >= 0:
+                groups[position].append(row)
+        details = []
+        for turn, rows in zip(turn_stats, groups):
+            if turn["response"] is None or not rows:
+                continue
+            model_rows = [row for row in rows if row.get("recorded_phase") not in ("checkpoint", "compaction")]
+            timings = [row["ttft"] for row in model_rows if row["ttft"] is not None]
+            input_tokens = sum(row["uncached"] + row["cached"] + row["written"] for row in rows)
+            start, end = turn.pop("start"), turn.pop("end")
+            details.append({**turn, "elapsed": end - start if start is not None and end is not None and end >= start else None,
+                            "model_seconds": sum(row["seconds"] or 0 for row in model_rows) if any(row["seconds"] for row in model_rows) else None,
+                            "ttft": sum(timings) / len(timings) if timings else None,
+                            "cached": sum(row["cached"] for row in rows), "input": input_tokens,
+                            "tokens": sum(map(count_tokens, rows)), "usd": reference_total(rows, prices)})
         return {"turns": turns, "steps": steps, "tool_seconds": tool_time, "compactions": len(checkpoints),
                 "_since": seconds(message(raw_input, (1,)), 1),
                 "_turns": tuple(idx for idx, _ in inputs), "_checkpoint": checkpoint,
+                "_turn_metrics": details,
                 "_executor_routes": recorded_executor_routes(db),
                 "_recent_tools": recent_tools(db, inputs[-1][0]) if inputs else [],
                 "_checklist": native_task_checklist(db, inputs[-1][0]) if inputs else {}}
@@ -378,15 +407,43 @@ def waiting_kind(raw):
 SIDEBAR_FILE = APP_DATA / "plugin_data" / "agy-usage" / "sidebar.json"
 SIDEBAR_LOCK = Lock()
 SIDEBAR_LIMITS = (3, 6, 12, 0)
+DISPLAY_VALUES = {
+    "remember": (True, False), "icons": (False, True), "titleUnread": (False, True),
+    "view": ("daily", "recent", "models", "projects", "sessions", "quota"),
+    "chart": ("heat", "bars"), "metric": ("total", "calls", "usd"),
+}
+
+
+def display_options(data):
+    if not isinstance(data, dict):
+        return {}
+    return {key: value for key, value in data.items() if key in DISPLAY_VALUES
+            and type(value) is type(DISPLAY_VALUES[key][0]) and value in DISPLAY_VALUES[key]}
+
+
+def filter_presets(data):
+    if not isinstance(data, dict):
+        return {}
+    def valid(key, value):
+        if key in ("usageModels", "healthModels"):
+            return isinstance(value, list) and len(value) <= 100 and all(
+                isinstance(label, str) and len(label) <= 200 for label in value)
+        return isinstance(key, str) and len(key) <= 24 and (
+            type(value) is bool or isinstance(value, str) and len(value) <= 200)
+    return {name: values for name, values in list(data.items())[:20]
+            if isinstance(name, str) and 0 < len(name) <= 36 and isinstance(values, dict)
+            and len(values) <= 20 and all(valid(key, value) for key, value in values.items())}
 
 
 def sidebar_settings():
     try:
         data = json.loads(SIDEBAR_FILE.read_bytes())
         return {key: [item for item in data.get(key, []) if isinstance(item, str) and UUID.fullmatch(item)][:64]
-                for key in ("projects", "sessions")} | {"limit": data["limit"] if data.get("limit") in SIDEBAR_LIMITS else 6}
+                for key in ("projects", "sessions")} | {"limit": data["limit"] if data.get("limit") in SIDEBAR_LIMITS else 6,
+                                                        "display": display_options(data.get("display")),
+                                                        "presets": filter_presets(data.get("presets"))}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        return {"projects": [], "sessions": [], "limit": 6}
+        return {"projects": [], "sessions": [], "limit": 6, "display": {}, "presets": {}}
 
 
 def sidebar_change(request):
@@ -395,6 +452,14 @@ def sidebar_change(request):
         kind, key = request.get("kind"), request.get("key")
         if kind == "limit" and type(key) is int and key in SIDEBAR_LIMITS:
             data["limit"] = key
+        elif kind == "display" and (patch := display_options(key)):
+            data["display"].update(patch)
+        elif kind == "preset-save" and (preset := filter_presets({key: request.get("filters")} if isinstance(key, str) else {})):
+            if key not in data["presets"] and len(data["presets"]) >= 20:
+                return {"error": "已保存 20 个预设，请先删除一个"}
+            data["presets"].update(preset)
+        elif kind == "preset-delete" and isinstance(key, str):
+            data["presets"].pop(key, None)
         elif kind in ("projects", "sessions") and isinstance(key, str) and UUID.fullmatch(key):
             items = data[kind]
             if key in items:
@@ -428,6 +493,17 @@ def local_action(request, catalog=None):
             return sidebar_change(request)
         except OSError:
             return {"error": "无法保存侧栏设置。"}
+    if request.get("action") == "filter-presets":
+        kind = request.get("kind")
+        if kind == "list":
+            return {"presets": sidebar_settings()["presets"]}
+        if kind not in ("preset-save", "preset-delete"):
+            return {"error": "无法识别预设操作"}
+        try:
+            result = sidebar_change(request)
+            return {"presets": result["settings"]["presets"]} if "settings" in result else result
+        except OSError:
+            return {"error": "无法保存筛选预设"}
     if request.get("action") in ("update-check", "update-install"):
         return update_action(request["action"], request.get("version"))
     return file_action(request)
@@ -437,12 +513,12 @@ def conversation_activity(app_data):
     with readonly(app_data / "conversation_summaries.db") as db:
         rows = db.execute(
             "SELECT conversation_id, title, status, not_fully_idle, killed, raw_summary, "
-            "parent_conversation_id, nesting_depth FROM conversation_summaries "
+            "parent_conversation_id, nesting_depth, last_user_input_time, last_user_input_step_index FROM conversation_summaries "
             "ORDER BY last_modified_time DESC, conversation_id"
         ).fetchall()
     parents = {row[0]: row[6] for row in rows}
     roots, child_pending, children = {}, {}, {}
-    for cid, title, status, background, killed, raw, parent, depth in rows:
+    for cid, title, status, background, killed, raw, parent, depth, input_time, input_step in rows:
         if not UUID.fullmatch(cid or ""):
             continue
         # Fields from the desktop's CascadeTrajectorySummary and ConversationAnnotations.
@@ -484,10 +560,10 @@ def conversation_activity(app_data):
                                                           "state": state, "modified": modified})
             continue
         item = {"id": cid, "title": (title or "").strip() or "未命名会话"}
-        roots[cid] = (item, status, background, killed, waiting, modified, viewed, summary, annotations)
+        roots[cid] = (item, status, background, killed, waiting, modified, viewed, summary, annotations, input_time, input_step)
 
     pending, running, completed = [], [], []
-    for cid, (item, status, background, killed, waiting, modified, viewed, summary, annotations) in roots.items():
+    for cid, (item, status, background, killed, waiting, modified, viewed, summary, annotations, input_time, input_step) in roots.items():
         if not killed and status != CANCELING and (waiting or cid in child_pending):
             pending.append({**item, "state": waiting or child_pending[cid], "subagent": not waiting})
         elif not killed and status in WORKING:
@@ -500,7 +576,9 @@ def conversation_activity(app_data):
             if killed or summary.get(25):
                 outcome = "canceled" if killed or outcome == "canceled" else "interrupted"
             if outcome:
-                completed.append({**item, "revision": modified, "outcome": outcome})
+                revision = f"{input_step}:{input_time}" if input_time and input_step is not None else str(modified)
+                completed.append({**item, "revision": revision, "finishedAt": modified, "outcome": outcome,
+                                  "inferred": not (annotations.get(8) or viewed)})
     return {"pending": pending, "running": running, "completed": completed, "children": children,
             "sessions": [entry[0] for entry in roots.values()]}
 
@@ -524,7 +602,7 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
         version = (usage.cached[path][0], prices)
         if path not in cached_stats or cached_stats[path][0] != version:
             try:
-                stats = step_statistics(path)
+                stats = step_statistics(path, rows, prices)
             except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
                 pass
             else:
@@ -534,6 +612,10 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
             stats = cached_stats[path][1]
     progress = task_progress(usage.app_data, conversation, stats, rows[-1] if rows else None, prices)
     display_stats = {key: value for key, value in stats.items() if not key.startswith("_")}
+    unfinished = stats.get("_turns", ())[-1:] if progress["state"] not in ("idle", "success", "error", "canceled", "limit") else ()
+    if progress["background"]:
+        unfinished = stats.get("_turns", ())[-1:]
+    display_stats["turn_metrics"] = [item for item in stats.get("_turn_metrics", ()) if item["step"] not in unfinished]
     context_metrics = active_context(usage.contexts.get(path, ()), selected, catalog, window_mode,
                                      prices=prices, since=stats.get("_since"), turns=stats.get("_turns", ()),
                                      checkpoint=stats.get("_checkpoint"), executor_routes=stats.get("_executor_routes", ()))
@@ -541,6 +623,10 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
         return {"total": 0, "reference_usd": 0, "compactions": usage.compactions.get(path.stem, 0),
                 **display_stats, "task_progress": progress, **context_metrics}
     recent = rows[-1]
+    speed_history = [
+        round(row["output"] / row["seconds"], 1) for row in reversed(rows[-60:])
+        if row["seconds"] and row["output"] and row.get("recorded_phase") not in ("checkpoint", "compaction")
+    ][:16]
     total = sum(map(count_tokens, rows))
     input_tokens = total - sum(row["output"] for row in rows)
     timings = [row["ttft"] for row in rows if row.get("ttft") is not None]
@@ -557,6 +643,7 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
         "output": sum(row["output"] for row in rows),
         "hit": round(100 * sum(row["cached"] for row in rows) / input_tokens, 1) if input_tokens else None,
         "speed": round(recent["output"] / recent["seconds"], 1) if recent["seconds"] else None,
+        "speed_history": speed_history[::-1],
         **context_metrics,
     }
 
@@ -600,12 +687,12 @@ def poll(guard):
     quota_cache = {}
     connections = {}
     targets = {}
-    def build_report(filters, snapshot=None, catalog=None, fx=None):
+    def build_report(filters, snapshot=None, catalog=None, fx=None, force=False):
         key = json.dumps([filters, (snapshot or {}).get("read_at") if filters.get("cycle") or filters.get("quota_view") else None,
                           catalog if filters.get("comparison_view") else None], sort_keys=True)
         stamp, core = reports.get(key, (0, None))
         fx_ready = history.fx_job is None or history.fx_job[1].done()
-        if core is None or time.monotonic() - stamp > 20 or core["fx"]["pending"] and fx_ready:
+        if force or core is None or time.monotonic() - stamp > 20 or core["fx"]["pending"] and fx_ready:
             cached = dashboard_report(history, filters, snapshot, catalog, fx)
             if "error" in cached:
                 return cached
@@ -621,6 +708,7 @@ def poll(guard):
     latest_rate, week_usd = None, None
     activity, activity_due, titles = None, 0, {}
     sidebar, sidebar_due, sent_sidebar = None, 0, {}
+    display_settings = sidebar_settings()["display"]
     had_windows, last_rate_request = False, time.monotonic()
     cached_sessions = {}
     warmed = False
@@ -638,7 +726,8 @@ def poll(guard):
                     remove_renderers(connections, targets)
                     detached, attached = True, False
                     guard.sendto(IPC_DETACH, sender)
-            except TimeoutError:
+            except (TimeoutError, ConnectionResetError):
+                # Windows UDP can report ICMP from a short-lived installer probe.
                 pass
             if detached:
                 continue
@@ -738,7 +827,10 @@ def poll(guard):
                         if time.monotonic() >= expires:
                             metrics = session_metrics(usage, item["id"], item["model"], catalog, item["windowMode"]) or metrics
                             cached_sessions[cache_key] = (time.monotonic() + 2, metrics)
-                        sessions.append({**item, "usage": metrics})
+                        visible = set(item.get("visibleSteps", ()))
+                        turn_metrics = [turn for turn in metrics.get("turn_metrics", ()) if turn["response"] in visible]
+                        sessions.append({**{k: v for k, v in item.items() if k != "visibleSteps"},
+                                         "usage": dict(metrics, turn_metrics=turn_metrics)})
                     pending = probe.get("request")
                     request = requests.get(key)
                     request_key = (pending["epoch"], pending["id"]) if pending else None
@@ -747,8 +839,11 @@ def poll(guard):
                         requests.pop(key)
                         request = None
                     if pending and not request:
+                        if pending.get("force") is True:
+                            snapshot = quota_snapshot(https_port=port, sample=True)
+                            quota_cache[port] = (time.monotonic() + (60 if snapshot["available"] else 10), snapshot)
                         request = (*request_key, executor.submit(build_report, pending["filters"],
-                                                                 snapshot, catalog, latest_rate))
+                                                                 snapshot, catalog, latest_rate, pending.get("force") is True))
                         requests[key] = request
                     completed = None
                     if request and request[2].done():
@@ -762,12 +857,23 @@ def poll(guard):
                         file_requests[key] = file_request
                     if file_request and file_request[1].done():
                         file_result = {"id": file_request[0], **file_request[1].result()}
+                    display_receipt = None
+                    change = probe.get("displayChange")
+                    if isinstance(change, dict) and type(change.get("id")) is int:
+                        try:
+                            saved = sidebar_change({"kind": "display", "key": change.get("patch")})
+                            if "settings" in saved:
+                                display_settings = saved["settings"]["display"]
+                            display_receipt = {"id": change["id"], "error": saved.get("error")}
+                        except OSError:
+                            display_receipt = {"id": change["id"], "error": "显示设置保存失败"}
                     for session in sessions:
                         session["title"] = titles.get(session["id"], "")
                     payload = {"sessions": sessions, "quotas": quotas, "completed": completed,
                                "activity": {k: v for k, v in activity.items() if k not in {"sessions", "children"}} if activity else None,
                                "children": {item["id"]: activity["children"].get(item["id"], []) for item in sessions} if activity else {},
-                               "fileResult": file_result, "preview": {"week_usd": week_usd, "rate": latest_rate}}
+                               "fileResult": file_result, "display": display_settings, "displayReceipt": display_receipt,
+                               "preview": {"week_usd": week_usd, "rate": latest_rate}}
                     if key not in sent_sidebar or sent_sidebar[key] != sidebar:
                         payload["sidebar"] = sidebar
                     payload = json.dumps(payload)

@@ -19,6 +19,8 @@
   --agy-usage-radius-sm: 6px;
   --agy-usage-radius-control: 8px;
   --agy-usage-radius-card: 12px;
+  --agy-usage-menu-inset: 6px;
+  --agy-usage-menu-gap: 4px;
   --agy-usage-shadow: 0 6px 22px light-dark(#1616191c, #0008);
   --agy-usage-modal-shadow: 0 18px 56px light-dark(#1717192b, #0009);
   --agy-usage-scrim: rgb(15 15 17 / .32);
@@ -31,7 +33,21 @@
   box-shadow: var(--agy-usage-shadow); font: 12.5px/1.5 var(--agy-usage-font);
 }
 .agy-usage-toast { position: fixed; inset: auto 16px 16px auto; max-width: min(360px, 90vw); z-index: 2000; padding: 8px 12px; }
-[data-agy-file-menu] { position: fixed; inset: auto; width: min(208px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); overflow: auto; padding: 4px; }
+:is([data-agy-dashboard-shell] .seg, [data-agy-task-library] nav) {
+  display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--agy-usage-line); border-radius: 999px;
+  background: color-mix(in oklab, var(--agy-usage-panel) 66%, var(--agy-usage-hover));
+}
+:is([data-agy-dashboard-shell] .seg, [data-agy-task-library] nav) > button {
+  flex: none; min-height: 28px; padding: 2px 10px; border-radius: 999px;
+  color: var(--agy-usage-dim); font-size: 12.5px; white-space: nowrap;
+}
+:is([data-agy-dashboard-shell] .seg, [data-agy-task-library] nav) > button:hover {
+  background: transparent; color: var(--agy-usage-ink);
+}
+:is([data-agy-dashboard-shell] .seg, [data-agy-task-library] nav) > button:is([aria-selected=true], [aria-pressed=true]) {
+  color: var(--agy-usage-ink); background: var(--agy-usage-hover); font-weight: 600;
+}
+[data-agy-file-menu] { position: fixed; inset: auto; width: min(208px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); overflow: auto; padding: var(--agy-usage-menu-inset); }
 [data-agy-file-menu] button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 32px;
   padding: 5px 10px; border: 0; border-radius: var(--agy-usage-radius-sm); background: transparent;
   color: inherit; font: inherit; text-align: start; cursor: pointer; }

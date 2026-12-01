@@ -1,6 +1,7 @@
 """Antigravity MCP entry point and local dashboard HTTP server."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -31,7 +32,8 @@ class Dashboard(HTTPServer):
     def __init__(self, token, app_data=APP_DATA):
         super().__init__(("127.0.0.1", 0), Handler)
         self.prefix = "/" + token + "/"
-        self.usage = Usage(app_data)
+        self.fx_executor = ThreadPoolExecutor(max_workers=1)
+        self.usage = Usage(app_data, fx_executor=self.fx_executor)
         self.app_data = app_data
         self.timeout = 2
         self.last_used = time.monotonic()
@@ -42,8 +44,12 @@ class Dashboard(HTTPServer):
         self.prices_due = 0
         self.prices_job = None
 
-    def quotas(self):
-        if time.monotonic() - self.quota_checked >= 60 or self.quota is None:
+    def server_close(self):
+        self.fx_executor.shutdown(wait=False, cancel_futures=True)
+        super().server_close()
+
+    def quotas(self, force=False):
+        if force or time.monotonic() - self.quota_checked >= 60 or self.quota is None:
             self.quota = quota_snapshot(self.app_data, https_port=self.window_port(), read_scope=True)
             self.quota_checked = time.monotonic()
         return self.quota
@@ -114,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         args = {key: values[-1] for key, values in parse_qs(url.query).items()}
         try:
             hours = args.get("hours", "")
-            quota = self.server.quotas()
+            quota = self.server.quotas(force=args.get("refresh") == "1")
             report = self.server.usage.report(
                 args.get("start", ""), args.get("end", ""), args.get("conversation", ""),
                 args.get("fx") == "1", args.get("only") == "1", self.server.models(),

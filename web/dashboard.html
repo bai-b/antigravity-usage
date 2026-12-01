@@ -23,6 +23,14 @@
         <button type="button" id="tab-sessions" data-view="sessions" role="tab" aria-selected="false" aria-controls="detail-panel" tabindex="-1">会话</button>
         <button type="button" id="tab-quota" data-view="quota" role="tab" aria-selected="false" aria-controls="detail-panel" tabindex="-1">额度</button>
       </div>
+      <button id="display-trigger" type="button" class="ghost icon" aria-label="显示设置" title="显示设置" popovertarget="display-settings">⋯</button>
+      <div id="display-settings" class="dropdown-panel" popover="auto">
+        <h2>显示设置</h2>
+        <label class="session-scope" id="composer-display-setting" hidden>底栏仅显示图标<input id="composer-icons" type="checkbox" role="switch"></label>
+        <label class="session-scope">记住看板页签与图表<input id="remember-display" type="checkbox" role="switch"></label>
+        <label class="session-scope" id="title-unread-setting" hidden>任务栏显示未查看数<input id="title-unread" type="checkbox" role="switch"></label>
+        <p class="dim" id="display-notice" role="status"></p>
+      </div>
       <button id="refresh" type="button" class="ghost icon" aria-label="刷新" title="刷新">↻</button>
       <button id="close-dashboard" type="button" class="ghost icon" hidden aria-label="关闭用量看板" title="关闭（Esc）">×</button>
     </div>
@@ -43,6 +51,24 @@
       <label class="session-scope">仅统计所选会话<input id="only" type="checkbox" role="switch"></label>
     </div>
     <p class="dim" id="range-note"></p>
+    <p class="dim" id="filter-status" role="status"></p>
+    <div class="filter-tools">
+      <button id="preset-trigger" class="ghost dropdown-trigger" type="button" popovertarget="preset-panel" hidden>筛选预设</button>
+      <div id="preset-panel" class="dropdown-panel filter-menu" popover="auto">
+        <div id="preset-list" class="preset-list"></div>
+        <form id="preset-form">
+          <input id="preset-name" aria-label="预设名称" placeholder="预设名称" maxlength="36" required>
+          <button class="ghost" type="submit">保存当前筛选</button>
+        </form>
+        <p class="dim" id="preset-status" role="status"></p>
+      </div>
+      <button id="export-trigger" class="ghost dropdown-trigger" type="button" popovertarget="export-panel">导出</button>
+      <div id="export-panel" class="dropdown-panel filter-menu" popover="auto">
+        <button type="button" id="export-csv">下载 CSV</button>
+        <button type="button" id="export-summary">复制 Markdown 摘要</button>
+        <p class="dim" id="export-status" role="status"></p>
+      </div>
+    </div>
   </div>
   <div id="custom-range" class="filters" hidden>
     <label class="field">起<input id="start" type="date"></label>
@@ -170,18 +196,29 @@
       <h3>历史模型用量</h3>
     </section>
     <div id="request-filters" class="filterbar request-filters" hidden>
+      <div id="request-scope" class="request-scope" hidden>
+        <span id="request-scope-label"></span><button class="ghost" id="request-clear-scope" type="button">清除定位</button>
+      </div>
       <label class="field">模型<select id="request-model"><option value="">全部模型</option></select></label>
       <label class="field">状态<select id="request-status"><option value="">全部状态</option><option value="success">完成</option><option value="cache">疑似掉缓存</option><option value="error">调用异常</option></select></label>
       <button class="ghost" id="request-back" type="button">上一页</button>
       <span id="request-page" class="dim"></span>
       <button class="ghost" id="request-next" type="button">下一页</button>
     </div>
+    <section id="usage-contributors" hidden aria-label="该时段用量最高的会话"></section>
+    <section id="session-comparison" hidden aria-label="会话对比">
+      <div class="card-head">
+        <p id="comparison-status" class="dim" role="status"></p>
+        <button id="comparison-clear" class="ghost" type="button" hidden>清除选择</button>
+      </div>
+      <div class="scroll" id="comparison-result" hidden></div>
+    </section>
     <div class="scroll" id="table-area"></div>
   </section>
 
   <footer>
     <div class="footer-line"><p id="coverage">本机 Antigravity 桌面端 · UTC+08:00</p>
-      <p id="state" role="status">正在读取本机记录…</p><button id="update-check" type="button" hidden>检查更新</button></div>
+      <p id="state"></p><button id="update-check" type="button" hidden>检查更新</button></div>
     <p id="pricing"></p>
     <p id="pricing-sources" hidden></p>
     <p id="latest-fx" hidden></p>
