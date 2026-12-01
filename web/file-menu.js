@@ -13,6 +13,7 @@
   let menuId = 0;
   let toast;
   let toastTimer;
+  let dismissMenu;
 
   function fileLink(href) {
     if (!drivePath.test(href) && !/^file:\/\//i.test(href)) return null;
@@ -36,9 +37,7 @@
     if (!toast) {
       toast = document.createElement("div");
       toast.setAttribute("role", "status");
-      toast.style.cssText = "position:fixed;inset:auto 20px 20px auto;z-index:2000;padding:10px 14px;"
-        + "border:1px solid var(--agy-usage-line);border-radius:8px;color:var(--agy-usage-ink);"
-        + "background:var(--agy-usage-panel);box-shadow:var(--agy-usage-shadow)";
+      toast.className = "agy-usage-toast";
     }
     if (!toast.isConnected) document.body.append(toast);
     toast.textContent = message;
@@ -78,7 +77,86 @@
     else if (action === "copy") await copyText(result.text);
   }
 
+  function chooseAction(items, trigger, x, y) {
+    if (!HTMLElement.prototype.showPopover) return native.showContextMenu(items);
+    return new Promise(resolve => {
+      const menu = document.createElement("div");
+      menu.popover = "auto";
+      menu.setAttribute("data-agy-file-menu", "");
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("aria-label", "链接操作");
+      const previous = document.activeElement;
+      let submenu;
+      const finish = (id, restore = false) => {
+        if (dismissMenu !== finish) return;
+        dismissMenu = undefined;
+        menu.remove();
+        if (restore && previous?.isConnected) previous.focus({preventScroll:true});
+        resolve(id);
+      };
+      dismissMenu = finish;
+      function render(group, focusId) {
+        const buttons = [];
+        menu.replaceChildren();
+        for (const item of group) {
+          if (item.type === "separator") {
+            const line = document.createElement("hr");
+            menu.append(line);
+            continue;
+          }
+          const button = document.createElement("button");
+          button.type = "button";
+          button.setAttribute("role", "menuitem");
+          button.tabIndex = -1;
+          button.textContent = item.label;
+          if (item.submenu) button.setAttribute("aria-haspopup","menu");
+          if (item.id === "back") button.dataset.back = "";
+          button.addEventListener("click", () => {
+            if (item.submenu) {
+              submenu = item;
+              render([{id:"back", label:item.label}, {type:"separator"}, ...item.submenu]);
+            } else if (item.id === "back") {
+              const parent = submenu;
+              submenu = null;
+              render(items, parent.id);
+            } else finish(item.id, true);
+          });
+          menu.append(button);
+          buttons.push(button);
+          if (item.id === focusId) button.focus({preventScroll:true});
+        }
+        if (!focusId) buttons[0]?.focus({preventScroll:true});
+        menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + "px";
+        menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + "px";
+      }
+      menu.addEventListener("keydown", event => {
+        const buttons = [...menu.querySelectorAll("button")];
+        const index = buttons.indexOf(document.activeElement);
+        if (event.key === "Escape") finish(undefined, true);
+        else if (event.key === "Tab") { finish(undefined, true); return; }
+        else if (event.key === "Enter" || event.key === " ") {
+          if (!event.repeat) buttons[index]?.click();
+        }
+        else if (event.key === "ArrowLeft" && submenu) buttons[0].click();
+        else if (event.key === "ArrowRight" && buttons[index]?.hasAttribute("aria-haspopup")) buttons[index].click();
+        else if (event.key === "Home") buttons[0].focus();
+        else if (event.key === "End") buttons.at(-1).focus();
+        else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length].focus();
+        } else return;
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      menu.addEventListener("toggle", event => { if (event.newState === "closed") finish(); });
+      (trigger.closest("dialog[open]") || document.body).append(menu);
+      menu.showPopover();
+      render(items);
+    });
+  }
+
   async function openMenu(event) {
+    dismissMenu?.();
+    const id = ++menuId;
     if (!event.isTrusted || !(event.target instanceof Element)) return;
     const element = event.target.closest(`${linkSelector}, ${referenceSelector}`);
     if (!element || element.closest('[contenteditable="true"]')) return;
@@ -93,7 +171,6 @@
     }
     event.preventDefault();
     event.stopImmediatePropagation();
-    const id = ++menuId;
     const actions = new Map();
     const item = (name, label, select) => {
       actions.set(name, select);
@@ -134,7 +211,10 @@
           item("copy-link", "复制链接地址", () => copyText(href)),
         ].filter(Boolean);
       }
-      const selected = await native.showContextMenu(items);
+      const rect = element.getBoundingClientRect();
+      const keyboard = event.clientX === 0 && event.clientY === 0;
+      const selected = await chooseAction(items, element, keyboard ? rect.left : event.clientX,
+        keyboard ? rect.bottom : event.clientY);
       if (!events.signal.aborted && id === menuId) await actions.get(selected)?.();
     } catch {
       if (!events.signal.aborted) showError("无法打开右键菜单或完成所选操作。");
@@ -143,9 +223,12 @@
 
   state.removeFileMenu = () => {
     events.abort();
+    dismissMenu?.();
     if (pending) state.finishFileAction({id: pending.id, error: "文件操作已结束。"});
     clearTimeout(toastTimer);
     toast?.remove();
   };
+  window.addEventListener("pointerdown", () => { if (!dismissMenu) menuId++; },
+    {capture:true, signal:events.signal});
   window.addEventListener("contextmenu", openMenu, {capture: true, signal: events.signal});
 })();

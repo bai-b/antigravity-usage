@@ -45,7 +45,7 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 65
+BAR_VERSION = 68
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
 HTML = (WEB / "dashboard.html").read_text(encoding="utf-8").split("<body>", 1)[1].split("</body>", 1)[0]
 ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),

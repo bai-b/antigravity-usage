@@ -48,7 +48,7 @@
   function toastMessage(text) {
     if (lifecycle.signal.aborted) return;
     if (!toast) {
-      toast = element("p", "", "agy-task-toast");
+      toast = element("p", "", "agy-usage-toast");
       toast.setAttribute("role", "status");
     }
     toast.textContent = text;

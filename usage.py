@@ -148,7 +148,7 @@ def catalog_limit(entries):
     return None
 
 
-def executor_runs(db):
+def model_runs(db):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executor_metadata'").fetchone():
         return
     for (raw,) in db.execute("SELECT data FROM executor_metadata"):
@@ -159,13 +159,17 @@ def executor_runs(db):
         except ValueError:
             continue
         planned, executing = read_number(planner, 1), read_number(executor, 1)
-        if planned and executing and planned != executing:
-            yield run.get(9), read_number(run, 3), model_text(planner.get(28)), planned, executing
+        yield run.get(9), read_number(run, 3), model_text(planner.get(28)), planned, executing
 
 
-def generation_details(db):
+def executor_runs(db):
+    return (run for run in model_runs(db) if run[3] and run[4] and run[3] != run[4])
+
+
+def generation_details(db, model_runs_list):
     result = {}
-    runs = {key: (planned, executing) for key, _, _, planned, executing in executor_runs(db) if key}
+    runs = {key: (planned, executing) for key, _, _, planned, executing in model_runs_list
+            if key and planned and executing and planned != executing}
     for (raw,) in db.execute("SELECT data FROM gen_metadata"):
         indices = []
         chat_data = None
@@ -227,18 +231,53 @@ def readonly(path):
     return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1))
 
 
-def call_errors(db, details):
-    """Keep error records separate from billing. Attribute only by exact generation index."""
+def error_diagnostic(payload):
+    """Read the diagnostic fields only. Never retain error bodies or headers."""
+    try:
+        error = nested(nested(message(payload, (24,)), 24, (3,)), 3, (2, 5, 9))
+        text = b" ".join(v for n in (2, 9) if isinstance(v := error.get(n), bytes)).decode("utf-8", "replace")
+        codes = set(re.findall(r"No capacity available for model ([\w.-]+) on the server", text, re.I))
+        body = json.loads(error[5]) if error.get(5) else {}
+        for detail in body.get("error", {}).get("details", []):
+            if detail.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo":
+                name = detail.get("metadata", {}).get("model")
+                if isinstance(name, str) and re.fullmatch(r"[\w.-]{1,120}", name):
+                    codes.add(name)
+    except (ValueError, TypeError, AttributeError, UnicodeError):
+        return "", ""
+    text = text.casefold()
+    if "no capacity available" in text:
+        reason = "服务端容量不足"
+    elif "quota" in text and ("429" in text or "resource_exhausted" in text):
+        reason = "额度受限"
+    elif "deadline" in text or "timed out" in text:
+        reason = "请求超时"
+    elif "eof" in text or "stream was interrupted" in text or "connection reset" in text:
+        reason = "连接或响应流中断"
+    else:
+        reason = ""
+    return next(iter(codes)) if len(codes) == 1 else "", reason
+
+
+def call_errors(db, details, runs):
+    """Distinguish a model named in a failure from the target configured for its run."""
     errors = []
     matches = defaultdict(list)
     for index, detail in details.items():
         matches[id(detail)].append(index)
     assigned = set()
-    for index, raw in db.execute(
-        "SELECT idx, metadata FROM steps WHERE step_type=17 AND status=3 ORDER BY idx"
+    targets = defaultdict(set)
+    for key, _, name, planned, executing in runs:
+        if key and name:
+            targets[key].add((name, bool(planned and executing and planned != executing)))
+    columns = {row[1] for row in db.execute("PRAGMA table_info(steps)")}
+    payload_column = "step_payload" if "step_payload" in columns else "NULL"
+    for index, raw, payload in db.execute(
+        f"SELECT idx, metadata, {payload_column} FROM steps WHERE step_type=17 AND status=3 ORDER BY idx"
     ):
         try:
-            when = seconds(message(raw, (1,)), 1)
+            metadata = message(raw, (1, 12))
+            when = seconds(metadata, 1)
             moment = datetime.fromtimestamp(when, TZ) if when else None
         except (OSError, TypeError, ValueError, OverflowError):
             continue
@@ -252,9 +291,23 @@ def call_errors(db, details):
             continue
         if key is not None:
             assigned.add(key)
+        provider, reason = error_diagnostic(payload)
+        source = "生成记录" if model else ""
+        label = (detail[2] or model) if model else ""
+        if provider:
+            if provider != model:
+                label = provider
+            model, source = provider, "服务端错误"
+        elif not model and len(candidates := targets.get(metadata.get(12), ())) == 1:
+            model, composite = next(iter(candidates))
+            label = model
+            source = "编排目标 · 阶段未知" if composite else "请求目标"
+            if composite and "orchestrator" not in model.casefold():
+                label = "编排任务 · " + model
+                model = "orchestration:" + model
         errors.append({
             "time": moment.isoformat(timespec="milliseconds"), "day": moment.date().isoformat(),
-            "model": model, "label": detail[2] if model else "", "_message": marker,
+            "model": model, "label": label, "source": source, "reason": reason, "_message": marker,
             "_digest": sha256(str(index).encode("ascii") + b":" + raw).digest(),
             "_steps": matches[key] if key is not None else [],
         })
@@ -281,7 +334,8 @@ def checkpoint_indexes(db):
 def conversation_rows(path, *, health=False, context=False):
     with readonly(path) as db:
         db.execute("BEGIN")
-        details = generation_details(db)
+        runs = list(model_runs(db))
+        details = generation_details(db, runs)
         rows = []
         snapshots = []
         checkpoints = set(checkpoint_indexes(db))
@@ -324,7 +378,7 @@ def conversation_rows(path, *, health=False, context=False):
                 "_model_tag": actual_tag or tag, "_response_model": bool(details.get(index) and model == details[index][1]),
                 "billed_time": datetime.fromtimestamp(seconds(metadata, 8) or when, TZ).isoformat(timespec="milliseconds"),
             })
-        result = (rows, len(checkpoints), call_errors(db, details)) if health else (rows, len(checkpoints))
+        result = (rows, len(checkpoints), call_errors(db, details, runs)) if health else (rows, len(checkpoints))
         return (*result, snapshots) if context else result
 
 
@@ -560,7 +614,10 @@ def call_health(rows, errors, buckets, hourly, included, name_of, order):
             target["slow"] += first_token >= 10
     for error in errors:
         if included(error):
-            cell(error)["errors"] += 1
+            point = cell(error)
+            point["errors"] += 1
+            if error.get("source") in ("请求目标", "编排目标 · 阶段未知"):
+                point["target_only"] = point.get("target_only", 0) + 1
 
     models = []
     for label, cells in by_model.items():
@@ -756,11 +813,14 @@ def request_diagnostics(rows, errors, prices, app_data, names, titles, model, st
                     kind = "cache"
         if (not model or model == model_name) and (not status or status == kind):
             record = {k: row[k] for k in ("id", "time", "label", "uncached", "cached", "written", "output", "seconds", "ttft", "usd")}
+            diagnostic = errors[error] if error is not None else {}
             records.append(record | {"phase": phase, "status": kind, "model": model_name,
+                                     "source": diagnostic.get("source"), "reason": diagnostic.get("reason"),
                                      "recorded_model": row["model"],
                                      "billing_model": prices.model(row) if row["usd"] is not None else None})
     if not status or status == "error":
-        records.extend({"id": item["id"], "time": item["time"], "label": item.get("label") or "未归属错误",
+        records.extend({"id": item["id"], "time": item["time"], "label": item.get("label") or "模型未知",
+                        "source": item.get("source"), "reason": item.get("reason"),
                         "status": "error"} for index, item in enumerate(errors)
                        if index not in matched_errors and (not model or names(item) == model))
     records.sort(key=lambda row: row["time"], reverse=True)
@@ -789,7 +849,7 @@ class Usage:
         self.errors = {}
         self.contexts = {}
         # Increment the cache filename when the persisted row or fingerprint format changes.
-        self.history_file = app_data / "agy_usage_history_v3.json.gz" if persist_history else None
+        self.history_file = app_data / "agy_usage_history_v4.json.gz" if persist_history else None
         self.history_loaded = False
         self.history_dirty = False
         self.history_write_due = 0

@@ -1,14 +1,14 @@
 :root {
-  --agy-usage-bg: light-dark(#f5f6f8, #14161b);
-  --agy-usage-panel: light-dark(#fff, #1b1e25);
-  --agy-usage-hover: light-dark(#edf0f5, #242833);
-  --agy-usage-line: light-dark(#dfe4ed, #353b48);
-  --agy-usage-line-soft: light-dark(#edf0f5, #2a2f3a);
-  --agy-usage-control: light-dark(#7b8698, #6b7890);
+  --agy-usage-bg: light-dark(#fdfdfd, #0d0d0f);
+  --agy-usage-panel: light-dark(#fff, #141416);
+  --agy-usage-hover: light-dark(#f0f0f0, #242426);
+  --agy-usage-line: light-dark(#ececed, #29292d);
+  --agy-usage-line-soft: light-dark(#f0f0f1, #232326);
+  --agy-usage-control: light-dark(#a7a7af, #73737c);
   --agy-usage-track: light-dark(#c7d0df, #515d73);
-  --agy-usage-ink: light-dark(#171e2b, #edf1f8);
-  --agy-usage-dim: light-dark(#525e73, #aeb8ca);
-  --agy-usage-accent: light-dark(#255bbd, #9abaff);
+  --agy-usage-ink: light-dark(#171719, #f0f0f2);
+  --agy-usage-dim: light-dark(#64646c, #a6a6af);
+  --agy-usage-accent: light-dark(#2b71bf, #6aa9f2);
   --agy-usage-accent-soft: light-dark(#e8efff, #223350);
   --agy-usage-good: light-dark(#146348, #8fdfb7);
   --agy-usage-good-soft: light-dark(#e3f3eb, #1d3d34);
@@ -19,6 +19,51 @@
   --agy-usage-radius-sm: 6px;
   --agy-usage-radius-control: 8px;
   --agy-usage-radius-card: 12px;
-  --agy-usage-shadow: 0 8px 24px light-dark(#171e2b24, #0008);
+  --agy-usage-shadow: 0 6px 22px light-dark(#1616191c, #0008);
+  --agy-usage-modal-shadow: 0 18px 56px light-dark(#1717192b, #0009);
+  --agy-usage-scrim: rgb(15 15 17 / .32);
   --agy-usage-font: "Inter", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+.agy-usage-toast, [data-agy-file-menu] {
+  box-sizing: border-box; margin: 0; color: var(--agy-usage-ink); background: var(--agy-usage-panel);
+  border: 1px solid var(--agy-usage-line); border-radius: var(--agy-usage-radius-card);
+  box-shadow: var(--agy-usage-shadow); font: 12.5px/1.5 var(--agy-usage-font);
+}
+.agy-usage-toast { position: fixed; inset: auto 16px 16px auto; max-width: min(360px, 90vw); z-index: 2000; padding: 8px 12px; }
+[data-agy-file-menu] { position: fixed; inset: auto; width: min(208px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); overflow: auto; padding: 4px; }
+[data-agy-file-menu] button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 32px;
+  padding: 5px 10px; border: 0; border-radius: var(--agy-usage-radius-sm); background: transparent;
+  color: inherit; font: inherit; text-align: start; cursor: pointer; }
+[data-agy-file-menu] button:is(:hover,:focus-visible) { background: var(--agy-usage-hover); }
+[data-agy-file-menu] button:focus-visible { outline: 1px solid var(--agy-usage-accent); outline-offset: -1px; }
+[data-agy-file-menu] button[aria-haspopup]::after, [data-agy-file-menu] button[data-back]::before {
+  content: ""; width: 6px; height: 6px; border: solid var(--agy-usage-dim); border-width: 1px 1px 0 0; transform: rotate(45deg);
+}
+[data-agy-file-menu] button[data-back] { justify-content: start; gap: 10px; }
+[data-agy-file-menu] button[data-back]::before { transform: rotate(-135deg); }
+[data-agy-file-menu] hr { border: 0; border-top: 1px solid var(--agy-usage-line); margin: 4px 6px; }
+
+/* The same picker rules apply inside the dashboard shadow root and the desktop UI. */
+@scope (:is([data-agy-dashboard-shell], [data-agy-usage-sidebar], [data-agy-task-library], [data-agy-task-panel])) {
+  @supports (appearance: base-select) {
+    select, select::picker(select) { appearance: base-select; }
+    select { align-items: center; gap: 10px; }
+    select::picker-icon {
+      content: ""; width: 6px; height: 6px; margin-inline: auto 2px; margin-top: -3px;
+      border: solid var(--agy-usage-dim); border-width: 0 1px 1px 0; transform: rotate(45deg); flex: none;
+    }
+    select::picker(select) {
+      padding: 4px; margin-block: 4px; min-width: max(anchor-size(width), 9rem);
+      max-width: min(28rem, 90vw); max-height: min(24rem, 55vh); overflow: auto; scrollbar-width: thin;
+      font: inherit; color: var(--agy-usage-ink); background: var(--agy-usage-panel);
+      border: 1px solid var(--agy-usage-line); border-radius: 10px; box-shadow: var(--agy-usage-shadow);
+    }
+    option { display: flex; gap: 8px; align-items: center; min-height: 32px; padding: 6px 9px;
+      white-space: normal; overflow-wrap: anywhere; border-radius: 6px; color: var(--agy-usage-ink); font-size: 12.5px; cursor: pointer; }
+    option::checkmark { order: 1; margin-left: auto; color: var(--agy-usage-accent); }
+    option:is(:hover, :checked, :focus-visible) { background: var(--agy-usage-hover); }
+    option:focus-visible { outline-offset: -2px; }
+    option:disabled { opacity: .5; cursor: default; }
+  }
 }

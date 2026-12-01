@@ -1,5 +1,5 @@
 (() => {
-const VERSION = 50;
+const VERSION = 53;
 function createDashboard(root, load, initialConversation) {
 const $ = id => root.querySelector("#" + id);
 const NS = "http://www.w3.org/2000/svg";
@@ -97,6 +97,13 @@ function table(headers, rows, empty) {
   return node;
 }
 
+function setOptions(select, entries) {
+  const options = select.options;
+  if (options.length === entries.length && entries.every(([label, value], i) =>
+    options[i].value === value && options[i].text === label)) return;
+  select.replaceChildren(...entries.map(([label, value]) => new Option(label, value)));
+}
+
 function drawHeatPicker(prefix, models, state) {
   const {selected} = state;
   const labels = [...new Set([...models.map(row => row.label), ...selected])];
@@ -144,7 +151,8 @@ function heatDetail(heatMetric, column, row, point) {
     const timing = point.median_ttft == null ? "暂无首 Token 耗时"
       : "首 Token 中位数 " + precise.format(point.median_ttft) + " 秒（" + num(point.timed) + " 条）";
     return column + " · " + (point.errors ? "有异常" : "无异常") + " · 完成 " + num(point.done)
-      + " · 异常 " + num(point.errors) + " · " + timing;
+      + " · 异常 " + num(point.errors)
+      + (point.target_only ? "（其中 " + num(point.target_only) + " 条仅确认请求目标）" : "") + " · " + timing;
   }
   if (heatMetric !== "usd") {
     return column + " · " + num(point[heatMetric]) + (heatMetric === "total" ? " Token" : " 次请求");
@@ -611,8 +619,8 @@ function renderTable(report, rows) {
     }
     const model = $("request-model");
     const selected = model.value;
-    model.replaceChildren(new Option("全部模型", ""), ...[...new Set([...report.models.map(x => x.model),
-      ...report.health.models.map(x => x.label).filter(Boolean), selected].filter(Boolean))].map(name => new Option(name, name)));
+    setOptions(model, [["全部模型", ""], ...[...new Set([...report.models.map(x => x.model),
+      ...report.health.models.map(x => x.label).filter(Boolean), selected].filter(Boolean))].map(name => [name, name])]);
     model.value = selected;
     const pages = Math.max(1, Math.ceil(query.total / query.page_size));
     requestPage = query.page;
@@ -624,9 +632,10 @@ function renderTable(report, rows) {
       query.rows.map(row => {
         const model = element("span", row.label);
         if (row.recorded_model) model.title = row.recorded_model;
+        if (row.source) model.append(element("small", row.source, "error-source"));
         return [stamp(row.time), row.session_title, model, row.billing_model || "—",
         {planning:"规划", implementing:"执行", compaction:"上下文压缩", checkpoint:"检查点"}[row.phase] || "—",
-        row.status === "success" ? "完成" : element("span", row.status === "cache" ? "疑似掉缓存" : "调用异常", "tag warn"),
+        row.status === "success" ? "完成" : element("span", row.status === "cache" ? "疑似掉缓存" : row.reason || "调用异常", "tag warn"),
         num(row.uncached), num(row.cached), num(row.written), num(row.output), row.ttft == null ? "—" : precise.format(row.ttft) + " 秒",
         speed(ratio(row.output, row.seconds)), usd(row.usd)];
       }), "暂无符合条件的调用"));
@@ -658,13 +667,44 @@ function renderTable(report, rows) {
     ]), "当前筛选没有数据"));
 }
 
+let sessionSignature = "";
+function drawSessions(report) {
+  const query = $("session-search").value.trim().toLocaleLowerCase();
+  const list = $("session");
+  const selected = follow ? "" : wanted;
+  const choices = [["", "跟随最近活跃会话"], ...report.sessions
+    .filter(item => !report.project || item.project === report.project).map(item => [item.id, item.title])];
+  if (selected && !choices.some(([id]) => id === selected)) choices.push([selected, "该会话暂无用量记录"]);
+  const visible = choices.filter(([, title]) => title.toLocaleLowerCase().includes(query));
+  const signature = JSON.stringify([selected, visible]);
+  if (signature === sessionSignature) return;
+  sessionSignature = signature;
+  const active = root.activeElement || document.activeElement;
+  const focused = list.contains(active) ? active.value : null;
+  const scroll = list.scrollTop;
+  list.replaceChildren(...visible.map(([id, title]) => {
+    const row = element("label", null, "session-row");
+    const input = element("input");
+    input.type = "radio";
+    input.name = "usage-session";
+    input.value = id;
+    input.checked = id === selected;
+    row.append(input, element("span", title));
+    return row;
+  }));
+  if (!visible.length) list.append(element("p", "没有匹配的会话", "empty"));
+  if (focused != null) ([...list.querySelectorAll("input")].find(node => node.value === focused)
+    || $("session-search")).focus({preventScroll:true});
+  list.scrollTop = scroll;
+}
+
 function draw(report) {
   const project = $("project");
   const group = $("quota-group");
   const groupName = group.value;
-  project.replaceChildren(new Option("全部项目", ""), ...report.projects.map(item => new Option(item.name, item.id)));
+  setOptions(project, [["全部项目", ""], ...report.projects.map(item => [item.name, item.id])]);
   project.value = report.project;
-  group.replaceChildren(...(report.quota?.groups || []).map(item => new Option(item.name, item.name)));
+  setOptions(group, (report.quota?.groups || []).map(item => [item.name, item.name]));
   if ([...group.options].some(item => item.value === groupName)) group.value = groupName;
   $("quota-period").disabled = !group.options.length;
   const period = report.period;
@@ -675,22 +715,14 @@ function draw(report) {
       ? `同类调用估算剩余 ${short(calibration.equivalent_remaining_tokens)} Token`
       : "") +
     (calibration?.unmatched > 0 ? ` · ${pct(calibration.unmatched)} 额度下降暂无对应本机调用` : "");
-  const selection = $("session");
   const current = report.sessions.find(item => item.id === report.selected);
-  const currentKey = follow ? "" : wanted;
-  const options = [new Option("最近活跃会话", ""), ...report.sessions.filter(item => !report.project || item.project === report.project)
-    .map(item => new Option(item.title, item.id))];
-  if (currentKey && !options.some(option => option.value === currentKey)) {
-    options.push(new Option("该会话暂无用量记录", currentKey));
-  }
-  selection.replaceChildren(...options);
-  selection.value = currentKey;
-  $("session-trigger").textContent = $("only").checked ? "仅所选会话" : "会话";
+  drawSessions(report);
+  $("session-caption").textContent = $("only").checked && current ? current.title : "会话";
   lastReport = report;
   const sum = report.all;
   const shownDays = seriesOf(report);
   $("range-note").textContent = shownDays.length ? `${shownDays[0].day} 至 ${shownDays.at(-1).day}` : "";
-  if (current) $("session-trigger").title = current.title;
+  $("session-trigger").title = current?.title || "选择会话";
   const avg = sum.priced ? sum.usd / sum.priced : null;
   tiles([
     ["请求次数", num(sum.calls), "已计价平均 " + usd(avg), "calls"],
@@ -779,8 +811,16 @@ for (const field of [$("request-model"), $("request-status"), $("quota-group"), 
 $("request-back").addEventListener("click", () => { requestPage -= 1; update(); });
 $("request-next").addEventListener("click", () => { requestPage += 1; update(); });
 
-$("session").addEventListener("change", () => {
-  wanted = $("session").value;
+$("session-search").addEventListener("input", () => { if (lastReport) drawSessions(lastReport); });
+$("session-filters").addEventListener("toggle", event => {
+  if (event.newState === "open") {
+    $("session-search").value = "";
+    if (lastReport) drawSessions(lastReport);
+    $("session-search").focus({preventScroll:true});
+  }
+});
+$("session").addEventListener("change", event => {
+  wanted = event.target.value;
   follow = !wanted;
   requestPage = 0;
   heatmaps["usage-heat"].page = heatmaps.health.page = 0;
@@ -907,17 +947,34 @@ function chooseRange() {
   windowDay = range === "today";
   windowHours = windowDay || range === "24h" ? 24 : 0;
   if (range === "custom") return;
-  const days = Number(range) || 0;
-  const today = localDate.format(new Date());
-  const first = new Date(today + "T12:00:00+08:00");
-  first.setTime(first.getTime() - (days - 1) * 86400000);
-  $("start").value = days ? localDate.format(first) : "";
-  $("end").value = days ? today : "";
+  setDateBounds(range);
   update();
+}
+function setDateBounds(range) {
+  if (range === "custom") return;
+  const end = new Date(localDate.format(new Date()) + "T00:00:00Z");
+  const first = new Date(end);
+  if (range === "week") first.setUTCDate(first.getUTCDate() - (first.getUTCDay() + 6) % 7);
+  else if (range === "month") first.setUTCDate(1);
+  else if (range === "previous-month") {
+    end.setUTCDate(0);
+    first.setUTCMonth(first.getUTCMonth() - 1, 1);
+  } else if (Number(range) > 0) first.setUTCDate(first.getUTCDate() - Number(range) + 1);
+  else {
+    $("start").value = $("end").value = "";
+    return;
+  }
+  $("start").value = first.toISOString().slice(0, 10);
+  $("end").value = end.toISOString().slice(0, 10);
 }
 $("date-range").addEventListener("change", chooseRange);
 update();
-const timer = setInterval(() => { if (!document.hidden) update(false); }, 15000);
+const timer = setInterval(() => {
+  if (!document.hidden) {
+    setDateBounds($("date-range").value);
+    update(false);
+  }
+}, 15000);
 return {dispose() { disposed = true; clearInterval(timer); }};
 }
 

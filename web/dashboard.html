@@ -9,7 +9,7 @@
   <script defer src="dashboard.js"></script>
 </head>
 <body>
-<div class="shell">
+<div class="shell" data-agy-dashboard-shell>
   <header class="head">
     <div class="headline">
       <h1>用量看板</h1>
@@ -32,13 +32,15 @@
     <select id="date-range" aria-label="时间范围" class="filter-chip">
       <option value="all">全部时间</option><option value="today">当天</option><option value="24h">最近 24 小时</option>
       <option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option>
+      <option value="week">本周</option><option value="month">本月</option><option value="previous-month">上月</option>
       <option value="cycle" id="quota-period">本额度周期</option><option value="custom">自定义</option>
     </select>
     <select id="project" aria-label="项目" class="filter-chip"><option value="">全部项目</option></select>
-    <button id="session-trigger" class="ghost dropdown-trigger filter-chip" type="button" popovertarget="session-filters">会话</button>
+    <button id="session-trigger" class="ghost dropdown-trigger filter-chip" type="button" popovertarget="session-filters"><span id="session-caption">会话</span></button>
     <div id="session-filters" class="dropdown-panel" popover="auto">
-      <label class="field wide">会话<select id="session"><option value="">最近活跃会话</option></select></label>
-      <label class="check"><input id="only" type="checkbox">仅所选会话</label>
+      <input id="session-search" type="search" aria-label="搜索会话名称" placeholder="搜索会话名称" autocomplete="off">
+      <div id="session" role="radiogroup" aria-label="选择会话"></div>
+      <label class="session-scope">仅统计所选会话<input id="only" type="checkbox" role="switch"></label>
     </div>
     <p class="dim" id="range-note"></p>
   </div>
