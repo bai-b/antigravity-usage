@@ -8,6 +8,7 @@ from datetime import datetime
 from functools import lru_cache
 import json
 import logging
+import math
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
@@ -33,9 +34,10 @@ except ImportError:  # older installs ship without the self-heal module
     def heal():
         return None
 
-from usage import (APP_DATA, LOOPBACK, ROOT, UUID, Usage, catalog_limit, catalog_selection, checkpoint_indexes, conversation_projects,
+from usage import (APP_DATA, LOOPBACK, ROOT, TZ, UUID, Usage, catalog_limit, catalog_selection, checkpoint_indexes, conversation_projects,
                    count_tokens, executor_runs, latest_usd_cny, message, LaunchModelCatalog, model_family, model_label, nested,
-                   quota_snapshot, quotas_by_model, read_number, readonly, reference_total, report_options, seconds, wire_fields)
+                   quota_snapshot, quotas_by_model, read_number, readonly, reference_total, report_options, retain_quota,
+                   seconds, wire_fields)
 
 
 DESKTOP_DATA = Path(os.environ["APPDATA"]) / "Antigravity"
@@ -45,7 +47,7 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 74
+BAR_VERSION = 89
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
 HTML = (WEB / "dashboard.html").read_text(encoding="utf-8").split("<body>", 1)[1].split("</body>", 1)[0]
 ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),
@@ -356,12 +358,17 @@ def task_progress(app_data, conversation, stats, recent=None, prices=None):
                     "CASCADE_RUN_STATUS_BUSY": "running",
                     "CASCADE_RUN_STATUS_CANCELING": "canceling",
                     "CASCADE_RUN_STATUS_WAITING_FOR_USER": "waiting",
-                    "CASCADE_RUN_STATUS_IDLE": "idle",
-                }.get(runtime, "")
+                }.get(runtime, "idle" if runtime in IDLE_STATUSES else "")
                 if killed:
                     status = "canceled"
-                elif status == "idle" and not background:
-                    status = END_REASONS.get(message(raw, (28,)).get(28), status)
+                elif runtime != CANCELING:
+                    summary = message(raw, (8, 25, 28))
+                    if 8 in summary:
+                        status = "waiting"
+                    elif status == "idle" and not background:
+                        status = END_REASONS.get(summary.get(28), status)
+                        if summary.get(25) and status != "canceled":
+                            status = "interrupted"
     except (OSError, sqlite3.Error, ValueError, TypeError):
         pass
     since = stats.get("_since")
@@ -434,6 +441,23 @@ def filter_presets(data):
             if isinstance(name, str) and 0 < len(name) <= 36 and isinstance(values, dict)
             and len(values) <= 20 and all(valid(key, value) for key, value in values.items())}
 
+def project_budgets(data):
+    if not isinstance(data, dict):
+        return {}
+    valid = {}
+    for project, item in list(data.items())[:64]:
+        if not isinstance(project, str) or not UUID.fullmatch(project) or not isinstance(item, dict):
+            continue
+        tokens, usd = item.get("tokens"), item.get("usd")
+        amounts = {}
+        if type(tokens) is int and 0 < tokens <= 1_000_000_000_000:
+            amounts["tokens"] = tokens
+        if type(usd) in (int, float) and 0 < usd <= 1_000_000_000 and math.isfinite(usd):
+            amounts["usd"] = usd
+        if amounts:
+            valid[project] = amounts
+    return valid
+
 
 def sidebar_settings():
     try:
@@ -441,9 +465,10 @@ def sidebar_settings():
         return {key: [item for item in data.get(key, []) if isinstance(item, str) and UUID.fullmatch(item)][:64]
                 for key in ("projects", "sessions")} | {"limit": data["limit"] if data.get("limit") in SIDEBAR_LIMITS else 6,
                                                         "display": display_options(data.get("display")),
-                                                        "presets": filter_presets(data.get("presets"))}
+                                                        "presets": filter_presets(data.get("presets")),
+                                                        "budgets": project_budgets(data.get("budgets"))}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        return {"projects": [], "sessions": [], "limit": 6, "display": {}, "presets": {}}
+        return {"projects": [], "sessions": [], "limit": 6, "display": {}, "presets": {}, "budgets": {}}
 
 
 def sidebar_change(request):
@@ -460,6 +485,17 @@ def sidebar_change(request):
             data["presets"].update(preset)
         elif kind == "preset-delete" and isinstance(key, str):
             data["presets"].pop(key, None)
+        elif kind == "project-budget" and isinstance(key, str) and UUID.fullmatch(key):
+            amounts = request.get("budget")
+            budget = project_budgets({key: amounts}).get(key)
+            if amounts == {}:
+                data["budgets"].pop(key, None)
+            elif budget and budget == amounts:
+                if key not in data["budgets"] and len(data["budgets"]) >= 64:
+                    return {"error": "已设置 64 个项目预算"}
+                data["budgets"][key] = budget
+            else:
+                return {"error": "请输入有效的项目预算"}
         elif kind in ("projects", "sessions") and isinstance(key, str) and UUID.fullmatch(key):
             items = data[kind]
             if key in items:
@@ -509,7 +545,40 @@ def local_action(request, catalog=None):
     return file_action(request)
 
 
-def conversation_activity(app_data):
+def inferred_task_activity(app_data, item, input_step, cache):
+    path = app_data / "conversations" / (item["id"] + ".db")
+    try:
+        stamp = path.stat().st_mtime_ns
+        wal = path.with_suffix(".db-wal")
+        try:
+            wal_stamp = wal.stat().st_mtime_ns
+        except FileNotFoundError:
+            wal_stamp = 0
+        version = (stamp, wal_stamp, input_step)
+        saved = cache.get(item["id"])
+        if saved and saved[0] == version:
+            return saved[1]
+        with readonly(path) as db:
+            tools = recent_tools(db, input_step if input_step is not None else -1)
+            moments = []
+            for raw, in db.execute("SELECT metadata FROM steps WHERE idx>=? ORDER BY idx DESC LIMIT 24",
+                                   (input_step if input_step is not None else 0,)):
+                meta = message(raw, (1, 8, 32))
+                moments.extend(value for field in (1, 8, 32) if (value := seconds(meta, field)))
+        tool = next((tool for tool in tools if tool["state"] == "running"), tools[0] if tools else None)
+        result = {"step": tool["summary"] or tool["name"] if tool else "",
+                  "toolRunning": bool(tool and tool["state"] == "running"),
+                  "toolStarted": tool["start"] if tool and tool["state"] == "running" else None,
+                  "activityRecorded": bool(moments),
+                  "lastStep": max(moments, default=None)}
+        cache[item["id"]] = (version, result)
+        return result
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return {}
+
+
+def conversation_activity(app_data, detail_cache=None):
+    detail_cache = detail_cache if detail_cache is not None else {}
     with readonly(app_data / "conversation_summaries.db") as db:
         rows = db.execute(
             "SELECT conversation_id, title, status, not_fully_idle, killed, raw_summary, "
@@ -564,12 +633,22 @@ def conversation_activity(app_data):
 
     pending, running, completed = [], [], []
     for cid, (item, status, background, killed, waiting, modified, viewed, summary, annotations, input_time, input_step) in roots.items():
+        try:
+            started = datetime.fromisoformat(input_time)
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=TZ)
+            started = started.timestamp()
+        except (TypeError, ValueError, OSError, OverflowError):
+            started = None
         if not killed and status != CANCELING and (waiting or cid in child_pending):
-            pending.append({**item, "state": waiting or child_pending[cid], "subagent": not waiting})
+            pending.append({**item, "state": waiting or child_pending[cid], "subagent": not waiting,
+                            "started": started, "lastActivity": modified})
         elif not killed and status in WORKING:
-            running.append({**item, "state": WORKING[status]})
+            running.append({**item, "state": WORKING[status], "started": started, "lastActivity": modified,
+                            "inputStep": input_step})
         elif not killed and status in IDLE_STATUSES and background:
-            running.append({**item, "state": "background"})
+            running.append({**item, "state": "background", "started": started, "lastActivity": modified,
+                            "inputStep": input_step})
         elif (status in IDLE_STATUSES and not background and modified
               and (annotations.get(8) or int(modified) > (viewed or 0))):
             outcome = END_REASONS.get(summary.get(28))
@@ -579,6 +658,16 @@ def conversation_activity(app_data):
                 revision = f"{input_step}:{input_time}" if input_time and input_step is not None else str(modified)
                 completed.append({**item, "revision": revision, "finishedAt": modified, "outcome": outcome,
                                   "inferred": not (annotations.get(8) or viewed)})
+    for item in running:
+        details = dict(inferred_task_activity(app_data, item, item.pop("inputStep"), detail_cache))
+        child_jobs = [child for child in children.get(item["id"], ())
+                      if child["state"] in ("running", "busy", "background", "canceling")]
+        activity_times = [item["lastActivity"], details.pop("lastStep", None), *(child["modified"] for child in child_jobs)]
+        item.update(details, activeChildren=len(child_jobs),
+                    lastActivity=max((value for value in activity_times if value), default=None))
+    active_ids = {item["id"] for item in running}
+    for cid in detail_cache.keys() - active_ids:
+        detail_cache.pop(cid)
     return {"pending": pending, "running": running, "completed": completed, "children": children,
             "sessions": [entry[0] for entry in roots.values()]}
 
@@ -612,7 +701,8 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
             stats = cached_stats[path][1]
     progress = task_progress(usage.app_data, conversation, stats, rows[-1] if rows else None, prices)
     display_stats = {key: value for key, value in stats.items() if not key.startswith("_")}
-    unfinished = stats.get("_turns", ())[-1:] if progress["state"] not in ("idle", "success", "error", "canceled", "limit") else ()
+    terminal = ("idle", "success", "error", "canceled", "interrupted", "limit")
+    unfinished = stats.get("_turns", ())[-1:] if progress["state"] not in terminal else ()
     if progress["background"]:
         unfinished = stats.get("_turns", ())[-1:]
     display_stats["turn_metrics"] = [item for item in stats.get("_turn_metrics", ()) if item["step"] not in unfinished]
@@ -648,18 +738,26 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
     }
 
 
-def dashboard_report(usage, filters, snapshot, catalog, fx):
+def dashboard_report(usage, filters, snapshot, catalog, fx, budgets=None):
     try:
         report = usage.report(
             filters.get("start", ""), filters.get("end", ""), filters.get("conversation", ""),
             True, filters.get("only") is True, catalog, filters.get("hours") or 0,
             filters.get("day") is True, health=True, health_window=filters.get("health_window", "24h"),
-            **report_options(filters, snapshot, usage.app_data),
+            budgets=budgets, **report_options(filters, snapshot, usage.app_data),
         )
         return {"report": report | {"quota": {k: v for k, v in (snapshot or {}).items() if not k.startswith("_")},
                                      "latest_fx": fx}}
     except (OSError, sqlite3.Error, TypeError, ValueError) as error:
         return {"error": str(error) if isinstance(error, ValueError) else "暂时无法读取本机记录"}
+
+
+def completed_job(job, description, fallback=None):
+    try:
+        return job.result()
+    except Exception:
+        LOG.warning("%s failed", description, exc_info=True)
+        return fallback
 
 
 def remove_renderers(connections, targets):
@@ -685,15 +783,28 @@ def poll(guard):
     reports = {}
     catalogs = LaunchModelCatalog()
     quota_cache = {}
+
+    def read_quota(port, force=False):
+        expires, previous = quota_cache.get(port, (0, None))
+        if force or time.monotonic() >= expires:
+            current = quota_snapshot(https_port=port, sample=True)
+            snapshot = retain_quota(current, previous)
+            quota_cache[port] = (time.monotonic() + (60 if current["available"] else 10), snapshot)
+            return snapshot
+        return retain_quota({"available": False, "groups": []}, previous) if previous.get("stale") else previous
+
     connections = {}
     targets = {}
     def build_report(filters, snapshot=None, catalog=None, fx=None, force=False):
-        key = json.dumps([filters, (snapshot or {}).get("read_at") if filters.get("cycle") or filters.get("quota_view") else None,
-                          catalog if filters.get("comparison_view") else None], sort_keys=True)
+        budgets = sidebar_settings()["budgets"]
+        quota = snapshot if filters.get("cycle") or filters.get("quota_view") else None
+        key = load_book(history.app_data), json.dumps([filters, quota, catalog, budgets], sort_keys=True)
         stamp, core = reports.get(key, (0, None))
         fx_ready = history.fx_job is None or history.fx_job[1].done()
-        if force or core is None or time.monotonic() - stamp > 20 or core["fx"]["pending"] and fx_ready:
-            cached = dashboard_report(history, filters, snapshot, catalog, fx)
+        if (force or core is None or time.monotonic() - stamp > 20
+                or datetime.fromisoformat(core["valid_until"]) <= datetime.now(TZ)
+                or core["fx"]["pending"] and fx_ready):
+            cached = dashboard_report(history, filters, snapshot, catalog, fx, budgets)
             if "error" in cached:
                 return cached
             core = cached["report"]
@@ -707,6 +818,7 @@ def poll(guard):
     prices_job, prices_due = None, 0
     latest_rate, week_usd = None, None
     activity, activity_due, titles = None, 0, {}
+    task_detail_cache = {}
     sidebar, sidebar_due, sent_sidebar = None, 0, {}
     display_settings = sidebar_settings()["display"]
     had_windows, last_rate_request = False, time.monotonic()
@@ -742,7 +854,7 @@ def poll(guard):
                     LOG.debug("inspector self-heal failed", exc_info=True)
             now = time.monotonic()
             if rate_job is not None and rate_job.done():
-                quote = rate_job.result()
+                quote = completed_job(rate_job, "Latest exchange rate")
                 if quote is not None:
                     latest_rate = quote
                 rate_job, rate_due = None, now + (3600 if quote else 60)
@@ -752,21 +864,15 @@ def poll(guard):
             if rate_job is None and targets and now >= rate_due:
                 rate_job, last_rate_request = rate_executor.submit(latest_usd_cny), now
             if prices_job is not None and prices_job.done():
-                try:
-                    if prices_job.result():
-                        cached_sessions.clear()
-                        week_due = 0
-                except (OSError, ValueError):
-                    LOG.debug("Could not refresh public pricing sources", exc_info=True)
+                if completed_job(prices_job, "Public pricing refresh"):
+                    cached_sessions.clear()
+                    week_due = 0
                 prices_job = None
             if prices_job is None and targets and now >= prices_due:
                 prices_job = rate_executor.submit(refresh_sources, APP_DATA)
                 prices_due = now + 300
             if week_job is not None and week_job.done():
-                try:
-                    week_usd = week_job.result()
-                except (OSError, ValueError, sqlite3.Error):
-                    pass
+                week_usd = completed_job(week_job, "Weekly usage preview", week_usd)
                 week_job, week_due = None, now + 30
             for key in list(connections.keys() - targets.keys()):
                 connections.pop(key).close()
@@ -783,7 +889,7 @@ def poll(guard):
             if now >= activity_due:
                 activity_due = now + 2
                 try:
-                    activity = conversation_activity(usage.app_data)
+                    activity = conversation_activity(usage.app_data, task_detail_cache)
                     titles = {entry["id"]: entry["title"] for entry in activity["sessions"]}
                     if now >= sidebar_due:
                         sidebar_due = now + 3
@@ -807,18 +913,20 @@ def poll(guard):
                     if not probe:
                         continue
                     port = int(authority.rsplit(":", 1)[-1])
+                    if launch[1] != catalogs.launch:
+                        quota_cache.clear()
                     catalog = catalogs.get(launch[1], port)
-                    expires, snapshot = quota_cache.get(port, (0, {}))
-                    if time.monotonic() >= expires:
-                        snapshot = quota_snapshot(https_port=port, sample=True)
-                        quota_cache[port] = (time.monotonic() + (60 if snapshot["available"] else 10), snapshot)
+                    snapshot = read_quota(port)
                     quotas = quotas_by_model(snapshot["groups"], {item["model"] for item in probe["inputs"]}, catalog)
+                    if snapshot.get("stale"):
+                        quotas = {label: dict(quota, stale_at=snapshot["read_at"]) for label, quota in quotas.items()}
                     if not warmed:
                         warmed = True
                         warm = dict(start="", end="", conversation=next((item["id"] for item in probe["inputs"]), ""),
                                     only=False, hours=0, day=False, health_window="24h", project="", cycle="",
                                     quota_group="", comparison_view=False, request_view=False, quota_view=False,
-                                    request_model="", request_status="", request_page=0)
+                                    sessions_view=False, request_model="", request_status="", request_page=0,
+                                    request_origin="", request_bucket="", request_group="", request_anchor="")
                         executor.submit(build_report, warm, snapshot, catalog, latest_rate)
                     sessions = []
                     for item in probe["inputs"]:
@@ -840,23 +948,28 @@ def poll(guard):
                         request = None
                     if pending and not request:
                         if pending.get("force") is True:
-                            snapshot = quota_snapshot(https_port=port, sample=True)
-                            quota_cache[port] = (time.monotonic() + (60 if snapshot["available"] else 10), snapshot)
+                            snapshot = read_quota(port, force=True)
                         request = (*request_key, executor.submit(build_report, pending["filters"],
                                                                  snapshot, catalog, latest_rate, pending.get("force") is True))
                         requests[key] = request
                     completed = None
                     if request and request[2].done():
-                        completed = {"epoch": request[0], "id": request[1], **request[2].result()}
-                        requests.pop(key)
+                        result = completed_job(request[2], "Dashboard report", {"error": "用量读取失败，请刷新重试"})
+                        completed = {"epoch": request[0], "id": request[1], **result}
                     file_result = None
                     file_pending = probe.get("fileAction")
                     file_request = file_requests.get(key)
-                    if not file_request and isinstance(file_pending, dict) and type(file_pending.get("id")) is int:
-                        file_request = (file_pending["id"], file_executor.submit(local_action, file_pending, catalog))
+                    pending_file_id = file_pending.get("id") if isinstance(file_pending, dict) else None
+                    if file_request and file_request[0] != pending_file_id:
+                        file_request[1].cancel()
+                        file_requests.pop(key)
+                        file_request = None
+                    if not file_request and type(pending_file_id) is int:
+                        file_request = (pending_file_id, file_executor.submit(local_action, file_pending, catalog))
                         file_requests[key] = file_request
                     if file_request and file_request[1].done():
-                        file_result = {"id": file_request[0], **file_request[1].result()}
+                        result = completed_job(file_request[1], "Local action", {"error": "本机操作失败，请重试。"})
+                        file_result = {"id": file_request[0], **result}
                     display_receipt = None
                     change = probe.get("displayChange")
                     if isinstance(change, dict) and type(change.get("id")) is int:
@@ -879,6 +992,8 @@ def poll(guard):
                     payload = json.dumps(payload)
                     evaluate(ws, renderer_code(authority, f"window.__agyUsageStatus.render({payload});"))
                     sent_sidebar[key] = sidebar
+                    if completed is not None:
+                        requests.pop(key)
                     if file_result is not None:
                         file_requests.pop(key)
                     attached = True

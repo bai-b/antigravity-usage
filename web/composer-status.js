@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 74) return;
+  if (window[key]?.version === 89) return;
   window[key]?.remove();
-  const state = window[key] = { version: 74, request: null };
+  const state = window[key] = { version: 89, request: null };
   const projectEvents = new AbortController();
   const sidebarSelector = '[role="navigation"][aria-label="Sidebar"], nav[aria-label="Sidebar"]';
   let dropSidebar;
@@ -263,6 +263,7 @@
   const styles = document.createElement("style");
   styles.textContent = `
     [data-agy-usage-dashboard]::backdrop {background:var(--agy-usage-scrim)}
+    .agy-usage-header-pill[data-low-quota] {background:var(--agy-usage-warn-soft);color:var(--agy-usage-warn)}
     [data-agy-folder-drop] {outline:2px dashed var(--agy-usage-accent);outline-offset:-4px;border-radius:var(--agy-usage-radius-card)}
     [data-agy-folder-drop] [data-testid="sidebar-add-project-button"] {background:var(--agy-usage-accent-soft);color:var(--agy-usage-accent)}
     [data-agy-usage-slot] {min-inline-size:0;align-self:stretch;padding-inline:4px}
@@ -399,7 +400,8 @@
     [data-agy-usage-running-list] section:not([hidden]) ~ section:not([hidden]) {border-block-start:1px solid var(--agy-usage-line);margin-block-start:6px;padding-block-start:6px}
     [data-agy-usage-running-list] h3 {margin:0;padding:4px 6px;color:var(--agy-usage-dim);font:inherit;font-weight:600}
     [data-agy-usage-running-list] ul {list-style:none;margin:0;padding:0}
-    [data-agy-usage-running-list] a {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;padding:5px 6px;border-radius:var(--agy-usage-radius-sm);text-decoration:none;color:inherit}
+    [data-agy-usage-running-list] a {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:3px 8px;
+      min-height:32px;padding:6px 8px;border-radius:var(--agy-usage-radius-sm);text-decoration:none;color:inherit}
     [data-agy-usage-running-list] a:hover {background:var(--agy-usage-hover)}
     [data-agy-usage-running-list] a:focus-visible {outline:2px solid var(--agy-usage-accent);outline-offset:-2px}
     [data-agy-usage-running-list] a[aria-current="page"] {color:var(--agy-usage-accent);background:var(--agy-usage-accent-soft)}
@@ -407,6 +409,10 @@
     [data-agy-usage-running-list] a span:nth-child(2), [data-agy-usage-running-list] p {color:var(--agy-usage-dim);font-size:11px}
     [data-agy-usage-running-list] a span:nth-child(2) {white-space:nowrap}
     [data-agy-usage-running-list] a span.agy-usage-activity-outcome {color:var(--agy-usage-warn)}
+    [data-agy-usage-running-list] a .agy-activity-note {grid-column:1/-1;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;
+      white-space:nowrap;color:var(--agy-usage-dim);font-size:11px;line-height:1.4}
+    [data-agy-usage-running-list] .agy-activity-step {grid-column:1/-1;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;
+      white-space:nowrap;color:var(--agy-usage-ink);font-size:11px}
     [data-agy-usage-running-list] p {margin:0;padding:5px 6px}
   `;
   // 旧版注入留下的同款基础样式一并清掉，重复注入不再累积。
@@ -873,7 +879,8 @@
         return;
       }
       const {pending = [], running, completed} = activity;
-      const key = JSON.stringify([pending, running, completed, current]);
+      const now = Date.now() / 1000;
+      const key = JSON.stringify([pending, running, completed, current, (pending.length || running.length) && Math.floor(now / 30)]);
       if (key === previous) return;
       previous = key;
       const pendingStates = Object.groupBy(pending, item => item.state);
@@ -899,7 +906,8 @@
         const {section, heading, list} = groups[name];
         section.hidden = !items.length;
         heading.textContent = label + " " + value(items.length);
-        list.replaceChildren(...items.map(({id, title, state, outcome, subagent}) => {
+        list.replaceChildren(...items.map(({id, title, state, outcome, subagent, started, lastActivity, step,
+          toolRunning, toolStarted, activeChildren, activityRecorded}) => {
           const row = document.createElement("li");
           const link = document.createElement("a");
           link.href = "/c/" + id;
@@ -909,12 +917,35 @@
           name.textContent = title;
           name.title = title;
           link.append(name);
-          const statusLabel = labels[state || outcome];
+          const idle = lastActivity ? Math.max(0, now - lastActivity) : null;
+          const quiet = Boolean(activityRecorded && state === "running" && !toolRunning && !activeChildren && idle >= 600);
+          const long = Boolean(toolRunning && toolStarted && now - toolStarted >= 300);
+          const statusLabel = quiet ? "可能停滞" : long ? "长时间运行" : labels[state || outcome];
           if (statusLabel) {
             const status = document.createElement("span");
             status.textContent = (subagent ? "子任务 · " : "") + statusLabel;
-            if (name === "pending" || outcome && outcome !== "success") status.className = "agy-usage-activity-outcome";
+            if (quiet || ["reply", "approval", "review", "confirmation"].includes(state)
+                || outcome && outcome !== "success") status.className = "agy-usage-activity-outcome";
             link.append(status);
+          }
+          if (!outcome) {
+            const elapsed = seconds => seconds < 60 ? "不到 1 分钟" : seconds < 3600
+              ? value(Math.floor(seconds / 60), " 分钟") : duration(seconds);
+            if (step) {
+              const current = document.createElement("small");
+              current.className = "agy-activity-step";
+              current.textContent = current.title = (toolRunning ? "当前 " : "最近 ") + step;
+              link.append(current);
+            }
+            const details = [activeChildren ? value(activeChildren, " 个子任务运行") : "",
+              started ? "本轮 " + elapsed(Math.max(0, now - started)) : "",
+              idle != null ? idle < 60 ? "刚有活动" : elapsed(idle) + "前有活动" : ""].filter(Boolean);
+            if (details.length) {
+              const note = document.createElement("small");
+              note.className = "agy-activity-note";
+              note.textContent = note.title = details.join(" · ");
+              link.append(note);
+            }
           }
           if (id === focusedId) focusedLink = link;
           row.append(link);
@@ -1189,7 +1220,8 @@
         view = state.createDashboard(root, (filters, showCached, force) => {
           const cacheKey = JSON.stringify(filters);
           const cached = dashboardCache.get(cacheKey);
-          const age = cached ? performance.now() - cached.time : Infinity;
+          const age = cached && Date.parse(cached.report.valid_until) > Date.now()
+            ? performance.now() - cached.time : Infinity;
           if (!force && age < 5000 && !cached.report.fx.pending) return Promise.resolve(cached.report);
           if (age < 300000) showCached?.(cached.report);
           return new Promise((resolve, reject) => {
@@ -1496,11 +1528,12 @@
       const contextPercent = usage.context != null ? decimal(usage.context) + "%" : "";
       const period = (window, label) => {
         const bucket = quota?.buckets.find(item => item.window === window);
-        if (!bucket) return null;
+        if (!bucket || Date.parse(bucket.reset) <= Date.now()) return null;
         const remaining = bucket.remaining == null ? "—" : value(Math.round(bucket.remaining * 1000) / 10, "%");
         const reset = bucket.reset && !Number.isNaN(Date.parse(bucket.reset))
           ? " · 北京时间 " + time.format(new Date(bucket.reset)) + " 重置" : "";
-        return [label + " " + remaining, quota.group + " · " + label + "剩余 " + remaining + reset];
+        const low = Number.isFinite(bucket.remaining) && bucket.remaining <= .15 && Date.parse(bucket.reset) > Date.now();
+        return {label:label + " " + remaining, reset: reset ? reset.split("北京时间 ")[1] : "暂无重置时间", low};
       };
       const stats=bar.usage.pills;
       const assign=(index,text,detail,short=text)=>{
@@ -1550,12 +1583,17 @@
       }, contextPercent || (usage.waiting_for_call ? "待读数" : context));
       const periods=[period("5h","5h"),period("weekly","周")].filter(Boolean);
       stats[3].button.hidden=!periods.length;
-      assign(3,periods.map(item=>item[0]).join(" · "),{
-        title:"剩余额度",value:quota?.group||"",rows:periods.map(item=>[item[0],item[1].split("北京时间 ")[1]||"暂无重置时间"])
+      stats[3].button.toggleAttribute("data-low-quota", periods.some(item => item.low));
+      assign(3,periods.map(item=>item.label).join(" · "),{
+        title:"剩余额度",value:quota?.group||"",rows:periods.map(item=>[item.label, item.reset]),
+        note:[quota?.stale_at ? "暂未同步 · 显示上次读数" : "",
+          periods.some(item => item.low) ? "额度偏低 · " + periods.filter(item => item.low).map(item => item.label).join(" · ") : ""
+        ].filter(Boolean).join(" · ")
       });
       const task = (reading?.id === conversation(input) && reading.usage?.task_progress) || {};
       const taskState = task.background ? "后台运行"
-        : {running:"运行中",waiting:"待处理",idle:"会话空闲",success:"已完成",error:"异常",canceled:"已取消",limit:"达到限制"}[task.state] || "状态未记录";
+        : {running:"运行中",waiting:"待处理",idle:"会话空闲",success:"已完成",error:"异常",canceling:"正在停止",
+           canceled:"已取消",interrupted:"已中断",limit:"达到限制"}[task.state] || "状态未记录";
       const planned = task.total > 0;
       const progress = planned ? 100 * task.done / task.total : null;
       const percent = planned ? value(Math.floor(progress), "%") : null;

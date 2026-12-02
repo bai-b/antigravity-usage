@@ -24,6 +24,9 @@ UPDATE = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-usage" /
 REPO = "bai-b/antigravity-usage"
 VERSION = re.compile(r"\d+\.\d+\.\d+\Z")
 UPDATE_LOCK = Lock()
+# Each forward or rollback attempt has a 95-second install and 18-second verification.
+UPDATE_RECOVERY_AFTER = 300
+INSTALLED_MARKER = Path.home() / ".gemini" / "config" / "plugins" / "agy-usage" / ".agy-usage-release"
 
 
 class ReleaseRedirect(HTTPRedirectHandler):
@@ -48,7 +51,15 @@ def progress(state=None, **values):
     file = UPDATE / "state.json"
     if state is None:
         try:
-            return json.loads(file.read_bytes())
+            result = json.loads(file.read_bytes())
+            if not isinstance(result, dict):
+                return {}
+            if result.get("state") == "installing" and time.time() - file.stat().st_mtime >= UPDATE_RECOVERY_AFTER:
+                version = result.get("version")
+                if isinstance(version, str) and installed_version() == version and ready():
+                    return {"state": "installed", "version": version}
+                return {"state": "failed", "error": "上次更新中断，可重新检查并安装。"}
+            return result
         except (OSError, ValueError):
             return {}
     UPDATE.mkdir(parents=True, exist_ok=True)
@@ -115,11 +126,17 @@ def run_install(folder):
                    creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def installed_version():
+    try:
+        return INSTALLED_MARKER.read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return None
+
+
 def verify_install(version):
     deadline = time.monotonic() + 18
-    marker = Path.home() / ".gemini" / "config" / "plugins" / "agy-usage" / ".agy-usage-release"
     while time.monotonic() < deadline:
-        if ready() and marker.read_text(encoding="ascii").strip() == version:
+        if installed_version() == version and ready():
             return
         time.sleep(.4)
     raise OSError("更新后未能连接当前 Antigravity 窗口")

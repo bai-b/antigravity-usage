@@ -68,7 +68,7 @@
 [data-agy-task-library]::backdrop {background:var(--agy-usage-scrim)}
 [data-agy-task-library] header {justify-content:space-between;padding:12px 16px;font-size:15px}
 .agy-task-library-actions {display:flex;align-items:center;gap:4px}
-[data-agy-task-library] nav {align-self:flex-start;max-width:calc(100% - 32px);overflow-x:auto;margin:0 16px 4px}
+[data-agy-task-library] nav {flex:none;align-self:flex-start;max-width:calc(100% - 32px);overflow-x:auto;overflow-y:hidden;margin:0 16px 4px}
 [data-agy-task-library] button {padding:5px 9px;min-height:28px}
 .agy-task-library-body {overflow:auto;min-height:0;padding:12px 16px 16px;scrollbar-width:thin}
 .agy-task-notice {margin:0;color:var(--task-muted)}
@@ -86,6 +86,15 @@
 .agy-task-link:hover {text-decoration:underline}
 .agy-task-inline-form {margin:6px 0}
 .agy-task-empty {margin:12px 0;color:var(--task-muted)}
+.agy-delivery-head {display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.agy-delivery-head h3 {margin:0;font-size:14px}
+.agy-delivery-section {border:1px solid var(--task-line);border-radius:var(--agy-usage-radius-card);margin-bottom:10px;padding:8px 10px}
+.agy-delivery-section h4 {margin:0;padding:2px 2px 5px;color:var(--task-muted);font-weight:600}
+.agy-delivery-section .agy-task-result:last-child {border-bottom:0}
+.agy-delivery-section article {display:grid;gap:2px;justify-items:stretch}
+[data-agy-task-library] .agy-delivery-section .agy-task-link {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;justify-self:start;max-width:100%;min-height:26px}
+.agy-delivery-details {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:2px 8px;color:var(--task-muted);font-size:11.5px}
+[data-agy-task-library] button.agy-delivery-origin {min-height:26px;padding:3px 7px;border:1px solid var(--task-line);color:var(--task-ink);font-size:11.5px}
 .agy-turn-metrics {display:block;clear:both;max-width:min(calc(100% - 16px),400px);margin:6px 8px 2px;color:var(--agy-usage-dim);font:12px/1.5 var(--agy-usage-font);font-variant-numeric:tabular-nums}
 .agy-turn-metrics summary {width:fit-content;padding:3px 7px;cursor:pointer;border-radius:var(--agy-usage-radius-sm)}
 .agy-turn-metrics summary:hover, .agy-turn-metrics[open] summary {background:var(--agy-usage-hover);color:var(--agy-usage-ink)}

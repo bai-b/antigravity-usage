@@ -15,8 +15,8 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
-from usage import APP_DATA, ROOT, UUID, Usage, LaunchModelCatalog, quota_snapshot, report_options
-from composer_status import desktop_launch, desktop_pages
+from usage import APP_DATA, ROOT, UUID, Usage, LaunchModelCatalog, quota_snapshot, report_options, retain_quota
+from composer_status import desktop_launch, desktop_pages, sidebar_settings
 from pricing import refresh_sources
 
 
@@ -39,6 +39,7 @@ class Dashboard(HTTPServer):
         self.last_used = time.monotonic()
         self.quota = None
         self.quota_checked = 0
+        self.quota_scope = None
         self.catalogs = LaunchModelCatalog(app_data)
         self.catalog_port = None
         self.prices_due = 0
@@ -49,9 +50,22 @@ class Dashboard(HTTPServer):
         super().server_close()
 
     def quotas(self, force=False):
-        if force or time.monotonic() - self.quota_checked >= 60 or self.quota is None:
-            self.quota = quota_snapshot(self.app_data, https_port=self.window_port(), read_scope=True)
+        interval = 60 if self.quota and self.quota["available"] else 10
+        if force or self.quota is None or time.monotonic() - self.quota_checked >= interval:
+            port = self.window_port()
+            try:
+                launch = desktop_launch()[1] if self.app_data == APP_DATA else None
+            except (OSError, ValueError, IndexError):
+                launch = None
+            scope = (launch, port)
+            if scope != self.quota_scope:
+                self.quota = None
+                self.quota_scope = scope
+            current = quota_snapshot(self.app_data, https_port=port, read_scope=True)
+            self.quota = retain_quota(current, self.quota if port is not None else None)
             self.quota_checked = time.monotonic()
+        elif self.quota.get("stale"):
+            self.quota = retain_quota({"available": False, "groups": []}, self.quota)
         return self.quota
 
     def models(self):
@@ -125,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                 args.get("start", ""), args.get("end", ""), args.get("conversation", ""),
                 args.get("fx") == "1", args.get("only") == "1", self.server.models(),
                 int(hours) if hours.isdigit() else 0, args.get("day") == "1", health=True,
-                health_window=args.get("health_window", "24h"),
+                health_window=args.get("health_window", "24h"), budgets=sidebar_settings()["budgets"],
                 **report_options(args, quota, self.server.app_data),
             )
             report["quota"] = {key: value for key, value in quota.items() if not key.startswith("_")}

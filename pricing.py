@@ -23,6 +23,7 @@ SOURCES = {
 MONTH_DATE = r"[A-Z][a-z]+\s+\d{1,2},\s+\d{4}"
 DATE_NOTE = re.compile(rf"\b(starting|through)\s+({MONTH_DATE})", re.I)
 MODEL_NAME = re.compile(r"(?:gemini\s+\d+(?:\.\d+)?\s+|(?:claude\s+)?(?:opus|sonnet|haiku|fable)\s+).+", re.I)
+ROUTE_PARSER = 2
 
 
 def official_day(text):
@@ -157,15 +158,28 @@ def parse_public(html, source, today):
     if source == "routes":
         options = {}
         for _, rows in document.tables:
-            if not rows or rows[0][:3] not in (["Model selector option", "Planner", "Implementation"],
-                                               ["Model selector option", "Planner", "Executor"]):
+            if not rows:
                 continue
-            for option, planner, executor, *_ in rows[1:]:
-                if key := title_key(option):
-                    ids = [model_id(planner), model_id(executor)]
-                    if not all(ids):
-                        raise ValueError("Unrecognized model in Orchestrator table")
-                    options[key] = ids
+            if rows[0][:3] == ["Role", "Responsibilities", "Supported models"]:
+                roles = {}
+                for title, _, models, *_ in rows[1:]:
+                    title = title_key(title)
+                    phase = "planning" if "(planner)" in title else "implementing" if title == "executor model" else ""
+                    if phase:
+                        ids = [model_id(re.sub(r"\s*\(default\)\s*$", "", label, flags=re.I)) for label in models.split(",")]
+                        if not all(ids):
+                            raise ValueError("Unrecognized model in Orchestrator role table")
+                        roles[phase] = list(dict.fromkeys(ids))
+                if set(roles) == {"planning", "implementing"}:
+                    return {"roles": roles}
+            elif rows[0][:3] in (["Model selector option", "Planner", "Implementation"],
+                                ["Model selector option", "Planner", "Executor"]):
+                for option, planner, executor, *_ in rows[1:]:
+                    if key := title_key(option):
+                        ids = [model_id(planner), model_id(executor)]
+                        if not all(ids):
+                            raise ValueError("Unrecognized model in Orchestrator table")
+                        options[key] = ids
         if not options:
             raise ValueError("Orchestrator table not found")
         return options
@@ -316,12 +330,14 @@ def refresh_sources(app_data, *, now=None, fetch=fetch_html):
         path = cache_file(app_data, source)
         old = read_cache(path)
         timestamp = now.timestamp()
-        if old.get("checked") == day or 0 <= timestamp - old.get("attempt", 0) < 3600:
+        parser = {"parser": ROUTE_PARSER} if source == "routes" else {}
+        if (not parser or old.get("parser") == ROUTE_PARSER) and (
+                old.get("checked") == day or 0 <= timestamp - old.get("attempt", 0) < 3600):
             return False
         try:
             data = parse_public(fetch(SOURCES[source][1]), source, today)
         except (OSError, ValueError, HTTPException):
-            write_cache(path, {**old, "attempt": timestamp, "failed": True})
+            write_cache(path, {**old, **parser, "attempt": timestamp, "failed": True})
             return False
         if source == "routes":
             old_routes = old.get("data") or SEED["routes"]
@@ -330,7 +346,7 @@ def refresh_sources(app_data, *, now=None, fetch=fetch_html):
                 history[day] = data
         else:
             history = merge_prices(old.get("data") or seed_prices(source), day, data)
-        write_cache(path, {"checked": day, "attempt": timestamp, "failed": False, "data": history})
+        write_cache(path, {**parser, "checked": day, "attempt": timestamp, "failed": False, "data": history})
         return True
 
     with ThreadPoolExecutor(max_workers=len(SOURCES)) as executor:
@@ -350,6 +366,14 @@ class PriceBook:
                 self.routes = cache.get("data") or SEED["routes"]
             else:
                 self.models.update(cache.get("data") or seed_prices(source))
+
+    def picker_route(self, label, day):
+        """Legacy launcher aliases identify a picker row, not an execution model."""
+        key = title_key(label)
+        for snapshot_day in sorted(self.routes, reverse=True):
+            if snapshot_day <= day and (route := self.routes[snapshot_day].get(key)):
+                return route
+        return None
 
     def model(self, row):
         raw = row["model"].casefold()

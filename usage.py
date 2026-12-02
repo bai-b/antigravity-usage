@@ -14,21 +14,20 @@ import re
 import sqlite3
 from statistics import median
 from tempfile import NamedTemporaryFile
-from threading import Lock
 import time
 from urllib.error import URLError
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from pricing import DEFAULT_BOOK, current_at, load_book, model_id, title_key
-from quota_history import estimate_quota, observed_cycle_start, read_history, record_quota, scope_for
+from quota_history import estimate_quota, observed_cycle_start, parse_reset, read_history, record_quota, scope_for
 
 ROOT = Path(__file__).resolve().parent
 APP_DATA = Path.home() / ".gemini" / "antigravity"
 TZ = timezone(timedelta(hours=8))
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 FX_CACHE = APP_DATA / "agy_usage_fx.json"
-FX_CACHE_LOCK = Lock()
+CONVERSATION_CACHE_VERSION = 5
 FALLBACK_FX = 7.10
 DIRECT = build_opener(ProxyHandler({}))
 MODEL_IDS = {
@@ -136,7 +135,9 @@ def catalog_selection(catalog, label):
             return exact
     family = model_family(label)
     return {key: entry for key, entry in catalog.items()
-            if family in entry.get("aliases", ()) or model_label(entry.get("group", {}).get("label", "")) == normalized}
+            if family in entry.get("aliases", ())
+            or normalized in (model_label(entry.get("group", {}).get("id", "")),
+                              model_label(entry.get("group", {}).get("label", "")))}
 
 
 def catalog_limit(entries):
@@ -268,7 +269,7 @@ def call_errors(db, details, runs):
     matches = defaultdict(list)
     for index, detail in details.items():
         matches[id(detail)].append(index)
-    assigned = set()
+    assigned = {}
     targets = defaultdict(set)
     for key, _, name, planned, executing in runs:
         if key and name:
@@ -290,11 +291,17 @@ def call_errors(db, details, runs):
         model = detail[1] if detail else ""
         marker = detail[0].get(7) if model else None
         key = id(detail) if model else None
-        if key is not None and key in assigned:
-            continue
-        if key is not None:
-            assigned.add(key)
         provider, reason = error_diagnostic(payload)
+        if prior := assigned.get(key):
+            # Preserve the first event's timestamp while enriching duplicate failure steps.
+            stronger = bool(provider and prior["source"] != "服务端错误")
+            if stronger:
+                if provider != prior["model"]:
+                    prior["label"] = provider
+                prior.update(model=provider, source="服务端错误")
+            if reason and (stronger or not prior["reason"]):
+                prior["reason"] = reason
+            continue
         source = "生成记录" if model else ""
         label = (detail[2] or model) if model else ""
         if provider:
@@ -314,6 +321,8 @@ def call_errors(db, details, runs):
             "_digest": sha256(str(index).encode("ascii") + b":" + raw).digest(),
             "_steps": matches[key] if key is not None else [],
         })
+        if key is not None:
+            assigned[key] = errors[-1]
     return errors
 
 
@@ -370,7 +379,7 @@ def conversation_rows(path, *, health=False, context=False):
             }
             if context and step_type == 15 and (status == 3 or used is not None):
                 snapshots.append({**identity, "context": used, "limit": limit, "breakdown": breakdown,
-                                  "_model_tag": tag or read_number(marker, 1)})
+                                  "_model_tag": actual_tag or tag or read_number(marker, 1)})
             if status != 3 or not (uncached + cached + written + output):
                 continue
             rows.append({
@@ -419,14 +428,35 @@ def read_fx_cache():
 
 
 def write_fx_cache(**fields):
+    temporary = None
     try:
-        with FX_CACHE_LOCK:
+        FX_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        # The desktop plugin and standalone dashboard can refresh at the same time.
+        with closing(sqlite3.connect(FX_CACHE.with_suffix(".lock.sqlite"), timeout=2)) as lock, lock:
+            lock.execute("BEGIN IMMEDIATE")
             data = read_fx_cache()
+            saved, received = data.get("rates"), fields.get("rates")
+            if isinstance(saved, dict) and isinstance(received, dict):
+                fields["rates"] = saved | received
+            old = data.get("latest")
+            new = fields.get("latest")
+            if (isinstance(old, dict) and isinstance(new, dict) and isinstance(old.get("date"), str)
+                    and type(old.get("rate")) in (int, float) and 0 < old["rate"] < 100
+                    and old["date"] > new.get("date", "")):
+                fields.pop("latest")
             data.update(fields)
-            FX_CACHE.parent.mkdir(parents=True, exist_ok=True)
-            FX_CACHE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except OSError:
+            with NamedTemporaryFile(dir=FX_CACHE.parent, prefix=".agy-usage-fx-", delete=False) as output:
+                temporary = Path(output.name)
+                output.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+            temporary.replace(FX_CACHE)
+    except (OSError, sqlite3.Error):
         pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def latest_usd_cny():
@@ -450,6 +480,19 @@ def latest_usd_cny():
     return None
 
 
+def fx_rates_in_range(rates, bounds):
+    valid = {}
+    for day, rate in rates.items() if isinstance(rates, dict) else ():
+        if type(rate) not in (int, float) or not 0 < rate < 100 or not isinstance(day, str):
+            continue
+        try:
+            if date.fromisoformat(day).isoformat() == day and bounds[0] <= day <= bounds[1]:
+                valid[day] = rate
+        except ValueError:
+            continue
+    return valid
+
+
 def fetch_fx_history(bounds):
     start, last = bounds
     request = Request(
@@ -459,8 +502,8 @@ def fetch_fx_history(bounds):
     try:
         with DIRECT.open(request, timeout=6) as response:
             rates = json.load(response)["rates"]
-        result = {day: rate["CNY"] for day, rate in rates.items()
-                  if isinstance(rate.get("CNY"), (int, float)) and 0 < rate["CNY"] < 100}
+        result = fx_rates_in_range({day: rate.get("CNY") for day, rate in rates.items()
+                                    if isinstance(rate, dict)}, bounds)
     except (OSError, URLError, AttributeError, KeyError, ValueError, TypeError):
         return {}
     if result:
@@ -471,18 +514,29 @@ def fetch_fx_history(bounds):
 
 def cached_fx_history(bounds):
     cache = read_fx_cache()
-    saved = cache.get("rates")
+    saved = fx_rates_in_range(cache.get("rates"), ("0001-01-01", bounds[1]))
     latest = cache.get("latest")
     rate = latest.get("rate") if isinstance(latest, dict) else None
     fallback = rate if type(rate) in (int, float) and 0 < rate < 100 else FALLBACK_FX
+    previous = max((day for day in saved if day < bounds[0]), default=None)
+    if previous:
+        fallback = saved[previous]
     dates = day_keys(*bounds)
     rates = {}
     for day in dates:
-        recorded = saved.get(day) if isinstance(saved, dict) else None
-        if type(recorded) in (int, float) and 0 < recorded < 100:
+        recorded = saved.get(day)
+        if recorded is not None:
             fallback = recorded
         rates[day] = fallback
     return rates
+
+
+def merge_fx_result(bounds, rates):
+    received = fx_rates_in_range(rates, bounds)
+    if not received:
+        return cached_fx_history(bounds), True
+    saved = fx_rates_in_range(read_fx_cache().get("rates"), bounds)
+    return saved | received, False
 
 
 def count_tokens(row):
@@ -527,7 +581,7 @@ def health_period(now, window):
         begin = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         next_month = (begin + timedelta(days=31)).replace(day=1)
         buckets = [(begin + timedelta(days=idx)).date().isoformat() for idx in range((next_month - begin).days)]
-    return begin.isoformat(timespec="seconds"), now.isoformat(timespec="seconds"), buckets
+    return begin.isoformat(timespec="milliseconds"), now.isoformat(timespec="milliseconds"), buckets
 
 
 def dashboard_model_names(catalog, rows):
@@ -595,14 +649,22 @@ def attribute_missing_models(rows):
                 row["label"] = next(iter(labels))
 
 
-def call_health(rows, errors, buckets, hourly, included, name_of, order):
+def call_error_links(errors):
+    # A generation can link a completed planner step and an error step together.
+    by_step = {(error["id"], step): index for index, error in enumerate(errors)
+               if error["model"] for step in error["_steps"]}
+    by_message = {error["_message"]: index for index, error in enumerate(errors)
+                  if error["model"] and error["_message"]}
+
+    def find(row):
+        return by_message.get(row.get("_health_message"), by_step.get((row["id"], row["step"])))
+
+    return find
+
+
+def call_health(rows, errors, buckets, hourly, included, name_of, order, find_error):
     by_model = defaultdict(dict)
     identities = defaultdict(set)
-    failures = [error for error in errors if error["model"]]
-    # A generation can link a completed planner step and an error step together.
-    # Count it once as an error in the heatmap while preserving logged usage.
-    failed_steps = {(error["id"], step) for error in failures for step in error["_steps"]}
-    failed_messages = {error["_message"] for error in failures if error["_message"]}
 
     def cell(row):
         model = name_of(row)
@@ -612,8 +674,7 @@ def call_health(rows, errors, buckets, hourly, included, name_of, order):
         return by_model[model].setdefault(key, {"done": 0, "errors": 0, "slow": 0, "ttft": []})
 
     for row in rows:
-        if ((row["id"], row["step"]) in failed_steps
-                or row.get("_health_message") in failed_messages):
+        if find_error(row) is not None:
             continue
         target = cell(row)
         target["done"] += 1
@@ -661,6 +722,8 @@ def usage_heatmap(by_model, models, buckets, hourly, *, billed=False):
                 "calls": len(rows),
                 "usd": math.fsum(dollars) if dollars else None,
                 "cny": math.fsum(yuan) if yuan else None,
+                "priced": len(dollars),
+                "converted": len(yuan),
                 "unpriced": len(rows) - len(dollars),
             }
         cards.append({"label": label, "ids": model["ids"], "cells": cells})
@@ -693,10 +756,10 @@ def conversation_projects(app_data):
 def quota_period(snapshot, group_name, window, app_data=APP_DATA):
     group = next((item for item in (snapshot or {}).get("groups", []) if item["name"] == group_name), None)
     bucket = next((item for item in group["buckets"] if item["window"] == window), None) if group else None
-    try:
-        end = datetime.fromisoformat(bucket["reset"]).astimezone(TZ)
-    except (KeyError, TypeError, ValueError):
+    reset = parse_reset(bucket.get("reset")) if bucket else None
+    if reset is None:
         return None
+    end = reset.astimezone(TZ)
     start = end - (timedelta(hours=5) if window == "5h" else timedelta(days=7))
     if not start <= datetime.now(TZ) < end:
         return None
@@ -716,28 +779,56 @@ def quota_period(snapshot, group_name, window, app_data=APP_DATA):
 
 def gemini_comparison(catalog, rows, prices, day):
     routes = current_at(prices.routes, day) or {}
+    roles = routes.get("roles", {})
+    names = {entry["group"]["id"]: entry["group"]["label"]
+             for entry in (catalog or {}).values() if entry.get("group")}
     options = {}
+    labels = defaultdict(list)
+    families = {}
     for key, entry in (catalog or {}).items():
         if not entry.get("selectable"):
             continue
         label = entry["label"]
         group = entry.get("group", {})
         route = routes.get(title_key(label))
-        if not (re.search(r"\bgemini\b", label, re.I) or key.startswith("gemini-")
-                or route and any(name.startswith("gemini-") for name in route)):
-            continue
         composite = bool(route or "orchestrator" in (key + " " + label).lower())
-        ids = route if composite else [next((name for name in
-            (key, group.get("id"), model_id(group.get("label") or label)) if name in prices.models), None)]
-        phases = [{"model": name, "rates": current_at(prices.models.get(name, {}), day) or None}
-                  for name in ids or []]
+        if not (composite or re.search(r"\bgemini\b", label, re.I) or key.startswith("gemini-")):
+            continue
+        if composite:
+            if roles:
+                picker = prices.picker_route(label, day)
+                planners = roles["planning"]
+                if picker:
+                    # Named legacy picker rows still identify a specific planner.
+                    planners = [picker[0]]
+                choices = [(role, name) for role, ids in
+                           (("planning", planners), ("implementing", roles["implementing"])) for name in ids]
+            else:
+                choices = list(zip(("planning", "implementing"), route or ()))
+        else:
+            choices = [("", next((name for name in
+                (key, group.get("id"), model_id(group.get("label") or label)) if name in prices.models), None))]
+        phases = [{"model": name, "label": names.get(name) or name, "role": role,
+                   "rates": current_at(prices.models.get(name, {}), day) or None} for role, name in choices]
         options[key] = {"label": label, "effort": entry.get("effort", ""), "limit": entry.get("limit"),
                         "composite": composite, "phases": phases}
+        labels[model_label(label)].append(key)
+        families[key] = group.get("id") or key
 
     samples = defaultdict(list)
     for row in rows:
-        if row["model"] in options and row.get("recorded_phase") not in ("compaction", "checkpoint"):
-            samples[row["model"]].append(row)
+        if row.get("recorded_phase") in ("compaction", "checkpoint"):
+            continue
+        identity = row["model"]
+        if identity in options:
+            samples[identity].append(row)
+            continue
+        keys = labels.get(model_label(row.get("label") or ""), ())
+        if len(keys) == 1:
+            key = keys[0]
+            family = families[key]
+            if identity == family or identity.startswith(family + "-"):
+                samples[key].append(row)
     for key, item in options.items():
         group = samples[key]
         timed = [r for r in group if r.get("seconds") and r["output"] > 0]
@@ -750,9 +841,9 @@ def gemini_comparison(catalog, rows, prices, day):
 
 def report_options(filters, snapshot, app_data=APP_DATA):
     window = filters.get("cycle", "")
-    period = quota_period(snapshot, filters.get("quota_group", ""), window, app_data) if window in ("5h", "weekly") else None
-    if window and period is None:
-        raise ValueError("当前额度组尚无有效的重置时间，请切换日期范围")
+    if window and window not in ("5h", "weekly"):
+        raise ValueError("额度周期无效")
+    period = quota_period(snapshot, filters.get("quota_group", ""), window, app_data) if window else None
     origin = filters.get("request_origin", "")
     bucket = filters.get("request_bucket", "")
     group = json.loads(filters.get("request_group") or "[]")
@@ -762,13 +853,20 @@ def report_options(filters, snapshot, app_data=APP_DATA):
         or not all(isinstance(name, str) and len(name) <= 200 for name in group)
     )):
         raise ValueError("调用明细的热力图筛选无效")
+    anchor = None
+    if origin == "health" and (timestamp := filters.get("request_anchor")):
+        anchor = parse_reset(timestamp)
+        if anchor is None or anchor.year < 1970:
+            raise ValueError("健康热力图时间无效")
     return {"project": filters.get("project", ""), "period": period, "quota": snapshot,
+            "cycle_unavailable": bool(window and period is None),
             "comparison_view": filters.get("comparison_view") in (True, "1"),
             "sessions_view": filters.get("sessions_view") in (True, "1"),
             "request_view": filters.get("request_view") in (True, "1"),
             "request_model": filters.get("request_model", ""), "request_status": filters.get("request_status", ""),
             "request_page": int(filters.get("request_page") or 0),
             "request_origin": origin, "request_bucket": bucket, "request_group": group if origin else (),
+            "request_anchor": anchor,
             "quota_view": filters.get("quota_view") in (True, "1")}
 
 
@@ -799,13 +897,12 @@ def quota_dashboard(rows, snapshot, catalog, app_data):
 
 
 def request_diagnostics(rows, errors, prices, app_data, names, titles, model, status, page,
-                        *, origin="", bucket="", group=(), billed=False):
+                        *, find_error, in_scope, origin="", bucket="", group=(), billed=False):
     records, previous, checkpoints = [], {}, {}
     models = set()
-    by_step = {(item["id"], step): index for index, item in enumerate(errors) for step in item["_steps"]}
-    by_message = {item["_message"]: index for index, item in enumerate(errors) if item["_message"]}
     matched_errors = set()
     usage_drill = origin == "usage"
+    billed_clock = billed and origin != "health"
     hourly = len(bucket) > 10
     group = set(group)
 
@@ -820,21 +917,24 @@ def request_diagnostics(rows, errors, prices, app_data, names, titles, model, st
         return not model or model == name
 
     for row in rows:
-        model_name = names(row)
         phase = prices.route_phase(row)
         key = row["id"], row["model"], phase
         prior = previous.get(key)
-        error = by_message.get(row.get("_health_message"), by_step.get((row["id"], row["step"])))
+        error = find_error(row)
         kind = "error" if error is not None else "success"
         if error is None:
             previous[key] = row
         else:
             previous.pop(key, None)
-            if error in matched_errors and not usage_drill:
+        # An adjacent call can establish the cache baseline even across the selected date boundary.
+        if not in_scope(row):
+            continue
+        model_name = names(row)
+        if error is not None and not usage_drill:
+            if error in matched_errors or not in_scope(errors[error]):
                 continue
             matched_errors.add(error)
-            if not usage_drill:
-                model_name = names(errors[error]) or "模型未知"
+            model_name = names(errors[error]) or "模型未知"
         current = row["cached"] + row["uncached"] + row["written"]
         if kind == "success" and prior and prior["cached"] >= 4000:
             total = prior["cached"] + prior["uncached"] + prior["written"]
@@ -856,14 +956,15 @@ def request_diagnostics(rows, errors, prices, app_data, names, titles, model, st
         if accepts(record_source, model_name, kind):
             record = {k: row[k] for k in ("id", "time", "label", "uncached", "cached", "written", "output", "seconds", "ttft", "usd", "cny")}
             label = (diagnostic.get("label") or model_name) if diagnostic and not usage_drill else record["label"]
+            recorded_time = row.get("billed_time", row["time"]) if billed_clock else record_source["time"]
             records.append(record | {"phase": phase, "status": kind, "model": model_name, "label": label,
-                                     "time": record_source["time"], "id": record_source["id"],
+                                     "time": recorded_time, "id": record_source["id"],
                                      "source": diagnostic.get("source"), "reason": diagnostic.get("reason"),
                                      "recorded_model": row["model"],
                                      "billing_model": prices.model(row) if row["usd"] is not None else None})
     for index, item in enumerate(errors if not usage_drill else ()):
         name = names(item) or "模型未知"
-        if index not in matched_errors and accepts(item, name, "error"):
+        if index not in matched_errors and in_scope(item) and accepts(item, name, "error"):
             records.append({"id": item["id"], "time": item["time"], "label": item.get("label") or name,
                             "source": item.get("source"), "reason": item.get("reason"),
                             "status": "error", "model": name})
@@ -881,12 +982,14 @@ def request_diagnostics(rows, errors, prices, app_data, names, titles, model, st
     for row in records:
         stamp = bucket if bucket else row["time"][:10]
         entry = export_days.setdefault(stamp, {"day": stamp, "calls": 0, "errors": 0, "total": 0,
-                                                "usd": None, "cny": None, "unpriced": 0})
+                                                "usd": None, "cny": None, "unpriced": 0, "priced": 0, "converted": 0})
         entry["calls"] += 1
         entry["errors"] += row["status"] == "error"
         if "uncached" in row:
             entry["total"] += count_tokens(row)
             entry["unpriced"] += row["usd"] is None
+            entry["priced"] += row["usd"] is not None
+            entry["converted"] += row["cny"] is not None
             for key in ("usd", "cny"):
                 if row[key] is not None:
                     entry[key] = (entry[key] or 0) + row[key]
@@ -905,7 +1008,65 @@ def encode_history_bytes(value):
 
 
 def decode_history_bytes(value):
-    return bytes.fromhex(value["bytes"]) if value.keys() == {"bytes"} else value
+    if value.keys() == {"bytes"}:
+        try:
+            return bytes.fromhex(value["bytes"])
+        except (TypeError, ValueError):
+            pass
+    return value
+
+
+def valid_cached_time(row, field):
+    try:
+        return datetime.fromisoformat(row[field]).tzinfo is not None
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def valid_cached_usage(row):
+    return (isinstance(row, dict)
+            and all(isinstance(row.get(key), str) for key in ("time", "billed_time", "day", "model", "label"))
+            and all(type(row.get(key)) is int for key in ("step", "uncached", "cached", "written", "output"))
+            and all(key in row and (row[key] is None or type(row[key]) in (int, float) and math.isfinite(row[key]))
+                    for key in ("seconds", "ttft"))
+            and row["day"] == row["time"][:10] and valid_cached_time(row, "time") and valid_cached_time(row, "billed_time")
+            and type(row.get("_model_tag")) in (int, type(None))
+            and "_message" in row and type(row["_message"]) in (bytes, int, type(None)))
+
+
+def valid_cached_error(row):
+    return (isinstance(row, dict)
+            and all(isinstance(row.get(key), str) for key in ("time", "day", "model", "label", "source", "reason"))
+            and row["day"] == row["time"][:10] and valid_cached_time(row, "time")
+            and isinstance(row.get("_digest"), bytes)
+            and "_message" in row and type(row["_message"]) in (bytes, int, type(None))
+            and isinstance(row.get("_steps"), list) and all(type(step) is int for step in row["_steps"]))
+
+
+def distinct_usage_rows(entries, conversation, health, seen):
+    for entry in entries:
+        marker = entry["_message"]
+        if marker and marker in seen:
+            continue
+        if marker:
+            seen.add(marker)
+        row = entry.copy()
+        row.pop("_message")
+        row["id"] = conversation
+        if health:
+            row["_health_message"] = marker
+        yield row
+
+
+def distinct_errors(entries, conversation, seen_messages, seen_digests):
+    for error in entries:
+        marker, digest = error["_message"], error["_digest"]
+        if digest in seen_digests or marker and marker in seen_messages:
+            continue
+        seen_digests.add(digest)
+        if marker:
+            seen_messages.add(marker)
+        yield {**error, "id": conversation}
 
 
 class Usage:
@@ -915,7 +1076,9 @@ class Usage:
         self.compactions = {}
         self.errors = {}
         self.contexts = {}
-        # Increment the cache filename when the persisted row or fingerprint format changes.
+        self.recorded_sessions = {}
+        self.cached_unreadable = 0
+        # The fingerprint includes the parser version, so an older cache can be rebuilt in place.
         self.history_file = app_data / "agy_usage_history_v4.json.gz" if persist_history else None
         self.history_loaded = False
         self.history_dirty = False
@@ -932,19 +1095,19 @@ class Usage:
         try:
             with gzip.open(self.history_file, "rt", encoding="utf-8") as stream:
                 records = json.load(stream, object_hook=decode_history_bytes)
-            restored = {}
-            for key, (version, rows, compactions, errors) in records.items():
-                if not UUID.fullmatch(key):
+            for key, record in records.items():
+                if not UUID.fullmatch(key) or not isinstance(record, list) or len(record) != 4:
                     continue
-                if type(compactions) is not int or not isinstance(rows, list) or not isinstance(errors, list):
-                    return
+                version, rows, compactions, errors = record
+                if (not isinstance(version, list) or not version or version[0] != CONVERSATION_CACHE_VERSION
+                        or type(compactions) is not int or not isinstance(rows, list) or not isinstance(errors, list)
+                        or not all(map(valid_cached_usage, rows)) or not all(map(valid_cached_error, errors))):
+                    continue
                 path = self.app_data / "conversations" / (key + ".db")
-                restored[path] = (tuple(version), rows, compactions, errors)
-            for path, (version, rows, compactions, errors) in restored.items():
-                self.cached[path] = (version, rows)
+                self.cached[path] = (tuple(version), rows)
                 self.compactions[path.stem] = compactions
                 self.errors[path] = errors
-        except (OSError, EOFError, ValueError, TypeError, AttributeError):
+        except (OSError, EOFError, ValueError, TypeError, OverflowError, AttributeError):
             pass
 
     def save_history(self):
@@ -974,10 +1137,11 @@ class Usage:
             wal_stat = wal.stat()
         except FileNotFoundError:
             wal_stat = None
-        version = (stat.st_ino, stat.st_mtime_ns, stat.st_size, wal_stat.st_ino if wal_stat else 0,
+        version = (CONVERSATION_CACHE_VERSION, stat.st_ino, stat.st_mtime_ns, stat.st_size, wal_stat.st_ino if wal_stat else 0,
                    wal_stat.st_mtime_ns if wal_stat else 0, wal_stat.st_size if wal_stat else 0)
         if (path not in self.cached or version != self.cached[path][0] or context and path not in self.contexts):
             rows, compactions, errors, *snapshots = conversation_rows(path, health=True, context=context)
+            attribute_missing_models(rows)
             self.cached[path] = (version, rows)
             self.compactions[path.stem] = compactions
             self.errors[path] = errors
@@ -999,36 +1163,31 @@ class Usage:
         if self.history_file and not self.history_loaded:
             self.load_history()
         rows, problems = [], 0
+        self.recorded_sessions = {}
+        self.cached_unreadable = 0
         seen = set()
         errors, seen_errors, seen_failed_messages = [], set(), set()
         for path in paths:
             try:
                 entries = self.read_conversation(path)
-            except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+            except FileNotFoundError:
                 problems += 1
                 continue
-            for entry in entries:
-                marker = entry["_message"]
-                if marker and marker in seen:
+            except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+                problems += 1
+                cached = self.cached.get(path)
+                if cached is None:
                     continue
-                if marker:
-                    seen.add(marker)
-                row = entry.copy()
-                row.pop("_message")
-                row["id"] = path.stem
-                if health:
-                    row["_health_message"] = marker
-                rows.append(row)
+                entries = cached[1]
+                self.cached_unreadable += 1
+            rows.extend(distinct_usage_rows(entries, path.stem, health, seen))
+            latest = max((entry["time"] for entry in entries), default="")
             if health:
-                for error in self.errors.get(path, ()):
-                    marker = error["_message"]
-                    digest = error["_digest"]
-                    if digest in seen_errors or marker and marker in seen_failed_messages:
-                        continue
-                    seen_errors.add(digest)
-                    if marker:
-                        seen_failed_messages.add(marker)
-                    errors.append({**error, "id": path.stem})
+                failure_rows = self.errors.get(path, ())
+                errors.extend(distinct_errors(failure_rows, path.stem, seen_failed_messages, seen_errors))
+                latest = max(latest, max((error["time"] for error in failure_rows), default=""))
+            if latest:
+                self.recorded_sessions[path.stem] = latest
         if self.history_file:
             for obsolete in self.cached.keys() - set(paths):
                 self.cached.pop(obsolete)
@@ -1040,13 +1199,20 @@ class Usage:
                 self.history_write_due = time.monotonic() + 60
                 self.save_history()
         rows.sort(key=lambda row: (row["time"], row["step"]))
-        attribute_missing_models(rows)
         if not health:
             for row in rows:
                 row.pop("_model_tag", None)
                 row.pop("_response_model", None)
         result = rows, titles, len(paths), problems
         return (*result, errors) if health else result
+
+    def conversation_scope(self, conversation, health):
+        path = self.app_data / "conversations" / (conversation + ".db")
+        entries = self.cached[path][1]
+        rows = sorted(distinct_usage_rows(entries, conversation, health, set()),
+                      key=lambda row: (row["time"], row["step"]))
+        errors = list(distinct_errors(self.errors.get(path, ()), conversation, set(), set())) if health else []
+        return rows, errors
 
     def week_reference_usd(self):
         today = datetime.now(TZ).date()
@@ -1069,7 +1235,7 @@ class Usage:
             if requested == bounds:
                 rates = job.result()
                 self.fx_checked = time.monotonic()
-                self.fx_rates, self.fx_fallback = (rates, False) if rates else (cached_fx_history(bounds), True)
+                self.fx_rates, self.fx_fallback = merge_fx_result(bounds, rates)
         if self.fx_checked and time.monotonic() - self.fx_checked < (60 if self.fx_fallback else 1800):
             return
         if self.fx_executor is not None:
@@ -1078,12 +1244,14 @@ class Usage:
             return
         rates = fetch_fx_history(bounds)
         self.fx_checked = time.monotonic()
-        self.fx_rates, self.fx_fallback = (rates, False) if rates else (cached_fx_history(bounds), True)
+        self.fx_rates, self.fx_fallback = merge_fx_result(bounds, rates)
 
     def report(self, start="", end="", conversation="", convert=False, only=False, catalog=None,
                hours=0, day=False, *, health=False, health_window="", project="", period=None, quota=None,
+               cycle_unavailable=False,
                request_view=False, request_model="", request_status="", request_page=0, quota_view=False,
-               comparison_view=False, sessions_view=False, request_origin="", request_bucket="", request_group=()):
+               comparison_view=False, sessions_view=False, request_origin="", request_bucket="", request_group=(),
+               request_anchor=None, budgets=None):
         start = date.fromisoformat(start).isoformat() if start else ""
         end = date.fromisoformat(end).isoformat() if end else ""
         if start and end and start > end:
@@ -1093,17 +1261,29 @@ class Usage:
         hours = max(0, min(int(hours or 0), 168))
         moment_now = datetime.now(TZ)
         prices = load_book(self.app_data)
+        budgets = budgets or {}
+        week_start = (moment_now.date() - timedelta(days=moment_now.weekday())).isoformat()
+        week_end = moment_now.date().isoformat()
+        upper_time = moment_now.isoformat(timespec="milliseconds")
+        deadline = moment_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        if period:
+            deadline = min(deadline, datetime.fromisoformat(period["end"]))
+        elif cycle_unavailable:
+            deadline = moment_now
         if day:
             start = end = moment_now.strftime("%Y-%m-%d")
-            cutoff = moment_now.strftime("%Y-%m-%dT00:00:00")
+            cutoff = moment_now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="milliseconds")
             hours = 24
         else:
-            cutoff = ((moment_now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
+            cutoff = ((moment_now - timedelta(hours=hours)).isoformat(timespec="milliseconds")
                       if hours else "")
         rows, titles, scanned, problems, *error_data = self.scan(health=health)
+        errors = error_data[0] if health else []
         by_project_id, project_names = conversation_projects(self.app_data)
         if period:
-            start, end = period["start"][:10], min(period["end"][:10], moment_now.date().isoformat())
+            last_in_cycle = datetime.fromisoformat(period["end"]) - timedelta(microseconds=1)
+            start = period["start"][:10]
+            end = min(last_in_cycle.date().isoformat(), moment_now.date().isoformat())
         first, last = (rows[0]["day"], rows[-1]["day"]) if rows else ("", "")
         if convert and first:
             self.load_rates(first, last)
@@ -1113,16 +1293,29 @@ class Usage:
         calendar = defaultdict(list)
         filtered = []
         project_rows = defaultdict(list)
+        budget_rows = defaultdict(list)
         cycle_rows = []
+        failures_by_session = {}
+        for error in errors:
+            cid = error["id"]
+            failures_by_session[cid] = max(failures_by_session.get(cid, ""), error["time"])
+
         def matches_project(row):
             return not project or by_project_id.get(row["id"], "unassigned") == project
 
-        selected = conversation or next((row["id"] for row in reversed(rows) if matches_project(row)), "")
+        latest_usage = next(((row["time"], row["id"]) for row in reversed(rows) if matches_project(row)), ("", ""))
+        latest_failure = max(((stamp, cid) for cid, stamp in failures_by_session.items()
+                              if not project or by_project_id.get(cid, "unassigned") == project), default=("", ""))
+        selected = conversation or max(latest_usage, latest_failure)[1]
+        selected_scope = self.conversation_scope(selected, health) if only and selected in self.recorded_sessions else None
+        detail_rows, detail_errors = selected_scope if selected_scope is not None else (rows, errors)
+        find_error = call_error_links(detail_errors) if health or request_view else None
         pool_map = {}
         if period:
             labels = {row["label"] for row in rows}
-            if health:
-                labels.update(error["label"] for error in error_data[0] if error["label"])
+            if selected_scope is not None:
+                labels.update(row["label"] for row in detail_rows)
+            labels.update(error["label"] for error in detail_errors if error["label"])
             pool_map = quotas_by_model((quota or {}).get("groups", []), labels, catalog)
 
         def in_cycle(row):
@@ -1130,17 +1323,20 @@ class Usage:
                     and pool_map.get(row.get("label"), {}).get("group") == period["group"])
 
         def included(row):
-            if only and row["id"] != selected:
+            if cycle_unavailable or only and row["id"] != selected:
                 return False
             if period:
                 return in_cycle(row)
             return not ((start and row["day"] < start) or (end and row["day"] > end)
-                        or (cutoff and row["time"][:19] < cutoff))
+                        or (cutoff and not cutoff <= row["time"] <= upper_time))
+
+        def in_report(row):
+            return included(row) and matches_project(row)
 
         if health:
-            name_of, model_order = dashboard_model_names(catalog, rows)
+            name_of, model_order = dashboard_model_names(catalog, detail_rows)
 
-        for row in rows:
+        def annotate(row):
             price = prices.rate(row)
             amount = cost_at_rate(row, price)
             pos = bisect_right(fx_days, row["day"])
@@ -1151,13 +1347,29 @@ class Usage:
             row.update(usd=amount, cny=amount * rate if amount is not None and rate else None,
                        _savings=savings_at_rate(row, price),
                        fx_date=fx_day, fx_rate=rate)
+
+        for row in rows:
+            annotate(row)
+            project_id = by_project_id.get(row["id"], "unassigned")
+            if project_id in budgets and week_start <= row["day"] <= week_end:
+                budget_rows[project_id].append(row)
             by_session[row["id"]].append(row)
             calendar[row["day"]].append(row)
             if period and in_cycle(row):
                 cycle_rows.append(row)
+        accounted = set()
+        if selected_scope is not None:
+            accounted = {row.get("_health_message") for row in by_session.get(selected, ())}
+            for row in detail_rows:
+                annotate(row)
+            by_session[selected] = detail_rows
+            if detail_errors:
+                failures_by_session[selected] = max(error["time"] for error in detail_errors)
+        for row in detail_rows:
             if not included(row):
                 continue
-            project_rows[by_project_id.get(row["id"], "unassigned")].append(row)
+            project_id = by_project_id.get(row["id"], "unassigned")
+            project_rows[project_id].append(row)
             if not matches_project(row):
                 continue
             filtered.append(row)
@@ -1171,32 +1383,33 @@ class Usage:
             if low and high:
                 daily_filled = [(key, daily.get(key) or []) for key in day_keys(low, high)]
         sessions = []
-        for key, group in by_session.items():
+        for key in by_session.keys() | failures_by_session.keys() | self.recorded_sessions.keys():
+            group = by_session.get(key, [])
             summary = aggregate(group)
             sessions.append({
-                "id": key, "title": titles.get(key) or key[:8], "updated": group[-1]["time"],
+                "id": key, "title": titles.get(key) or key[:8],
+                "updated": max(group[-1]["time"] if group else "", failures_by_session.get(key, ""),
+                               self.recorded_sessions.get(key, "")),
                 "project": by_project_id.get(key, "unassigned"),
                 "calls": len(group), "compactions": self.compactions.get(key, 0),
                 "total": summary["total"], "usd": summary["usd"],
                 "cny": summary["cny"], "unpriced": summary["unpriced"],
             })
-        sessions.sort(key=lambda item: item["updated"], reverse=True)
-        scoped_errors = [item for item in (error_data[0] if health else [])
-                         if included(item) and matches_project(item)] if request_view or sessions_view else []
+        sessions.sort(key=lambda item: (item["updated"], item["id"]), reverse=True)
         session_usage = None
         if sessions_view:
             groups = defaultdict(list)
             error_counts = defaultdict(int)
-            for item in scoped_errors:
-                error_counts[item["id"]] += 1
+            for item in detail_errors:
+                if in_report(item):
+                    error_counts[item["id"]] += 1
             for row in filtered:
                 groups[row["id"]].append(row)
             by_id = {item["id"]: item for item in sessions}
             session_usage = []
             for cid in groups.keys() | error_counts.keys():
                 items = groups[cid]
-                item = by_id.get(cid, {"id": cid, "title": titles.get(cid) or cid[:8], "updated": "",
-                                       "compactions": self.compactions.get(cid, 0)})
+                item = by_id[cid]
                 times = [row["seconds"] for row in items if row["seconds"]
                          and row.get("recorded_phase") not in ("checkpoint", "compaction")]
                 session_usage.append({**item, **aggregate(items), "model_seconds": sum(times) if times else None,
@@ -1223,44 +1436,46 @@ class Usage:
                 hourly_rows.append({"day": key, "hour": moment.strftime("%H:00"),
                                     **aggregate(hourly.get(key) or [])})
         health_data = None
-        request_rows, request_errors = filtered, scoped_errors
+        request_scope = in_report
         if health:
+            health_now = (min(request_anchor, moment_now).astimezone(TZ)
+                          if request_origin == "health" and request_anchor else moment_now)
+            health_as_of = health_now.isoformat(timespec="milliseconds")
             if health_window in ("24h", "month"):
-                low, high, buckets = health_period(moment_now, health_window)
+                low, high, buckets = health_period(health_now, health_window)
 
                 def in_health_window(row):
-                    return (low[:19] <= row["time"][:19] <= high[:19] and matches_project(row)
+                    return (low <= row["time"] <= high and matches_project(row)
                             and (not only or row["id"] == selected))
 
-                health_rows = [row for row in rows if in_health_window(row)]
+                health_rows = [row for row in detail_rows if in_health_window(row)]
                 health_data = call_health(
-                    health_rows, error_data[0], buckets, health_window == "24h",
-                    in_health_window, name_of, model_order,
+                    health_rows, detail_errors, buckets, health_window == "24h",
+                    in_health_window, name_of, model_order, find_error,
                 )
-                health_data.update(window=health_window, buckets=buckets)
+                health_data.update(window=health_window, buckets=buckets, as_of=health_as_of)
                 if request_origin == "health":
-                    request_rows = health_rows
-                    request_errors = [error for error in error_data[0] if in_health_window(error)]
+                    request_scope = in_health_window
             elif health_window == "all":
                 def in_health_session(row):
-                    return matches_project(row) and (not only or row["id"] == selected)
+                    return (row["time"] <= health_as_of and matches_project(row)
+                            and (not only or row["id"] == selected))
 
-                health_rows = [row for row in rows if in_health_session(row)]
+                health_rows = [row for row in detail_rows if in_health_session(row)]
                 health_data = call_health(
-                    health_rows, error_data[0], [], False,
-                    in_health_session, name_of, model_order,
+                    health_rows, detail_errors, [], False,
+                    in_health_session, name_of, model_order, find_error,
                 )
                 health_buckets = health_data["buckets"]
                 if health_buckets:
                     health_data["buckets"] = day_keys(health_buckets[0], health_buckets[-1])
-                health_data["window"] = health_window
+                health_data.update(window=health_window, as_of=health_as_of)
                 if request_origin == "health":
-                    request_rows = health_rows
-                    request_errors = [error for error in error_data[0] if in_health_session(error)]
+                    request_scope = in_health_session
             else:
                 buckets = [row["day"] for row in hourly_rows] if hours else [stamp for stamp, _ in daily_filled]
-                health_data = call_health(filtered, error_data[0], buckets, bool(hours),
-                                          lambda row: included(row) and matches_project(row), name_of, model_order)
+                health_data = call_health(filtered, detail_errors, buckets, bool(hours), in_report,
+                                          name_of, model_order, find_error)
             model_rows = [
                 {"model": label, "ids": sorted({row["model"] for row in group}),
                  "billing_models": sorted({prices.model(row) for row in group if row["usd"] is not None}),
@@ -1278,14 +1493,21 @@ class Usage:
                 [{"model": key, **aggregate(group)} for key, group in by_model.items()],
                 key=lambda item: item["total"], reverse=True,
             )
-        requests = request_diagnostics(request_rows, request_errors,
+        requests = request_diagnostics(detail_rows, detail_errors,
                                        prices, self.app_data, name_of if health else lambda row: row["label"],
                                        titles, request_model, request_status, request_page,
                                        origin=request_origin, bucket=request_bucket, group=request_group,
-                                       billed=bool(period)) if request_view else None
+                                       billed=bool(period), find_error=find_error,
+                                       in_scope=request_scope) if request_view else None
         projects = [{"id": key, "name": project_names.get(key, "未归属项目"),
                      **aggregate(project_rows.get(key, []))} for key in project_names.keys() | project_rows.keys()]
         projects.sort(key=lambda entry: (-entry["total"], entry["name"], entry["id"]))
+        budget_usage = {}
+        for cid, limits in budgets.items():
+            total = aggregate(budget_rows[cid])
+            budget_usage[cid] = {"limits": limits, "tokens": total["total"],
+                                 "usd": total["usd"] if total["calls"] else 0,
+                                 "unpriced": total["unpriced"]}
         if period:
             try:
                 period["calibration"] = estimate_quota(self.app_data / "plugin_data" / "agy-usage" / "quota-samples.json",
@@ -1294,12 +1516,18 @@ class Usage:
                 period["calibration"] = None
         return {
             "timezone": "UTC+08:00", "range": [first, last], "scanned": scanned, "unreadable": problems,
+            "cached_unreadable": self.cached_unreadable, "cycle_unavailable": cycle_unavailable,
+            "valid_until": deadline.isoformat(timespec="milliseconds"),
             "granularity": "hour" if hours else "day", "hours": hours, "day_mode": bool(day),
             "hourly": hourly_rows,
             "calendar": [{"day": day, **aggregate(group)} for day, group in calendar.items()],
             "sessions": sessions, "session_usage": session_usage, "selected": selected,
             "all": aggregate(filtered), "project": project,
+            "shared_calls": sum(marker not in accounted
+                                for row in filtered if (marker := row.get("_health_message")))
+            if selected_scope is not None else 0,
             "projects": projects, "period": period, "requests": requests,
+            "budget_usage": budget_usage, "budget_week": week_start,
             "quota_detail": quota_dashboard(rows, quota, catalog, self.app_data) if quota_view else None,
             "session": {**aggregate(session_rows), "compactions": self.compactions.get(selected, 0)},
             "latest": latest,
@@ -1355,6 +1583,18 @@ def desktop_read(info, method):
     return desktop_request(info, method)
 
 
+def valid_catalog_entry(entry):
+    if not isinstance(entry, dict) or not isinstance(entry.get("label"), str):
+        return False
+    group = entry.get("group", {})
+    aliases = entry.get("aliases", [])
+    return (isinstance(group, dict)
+            and (not group or all(isinstance(group.get(key), str) for key in ("id", "label")))
+            and isinstance(aliases, list) and all(isinstance(alias, str) for alias in aliases)
+            and isinstance(entry.get("effort", ""), str)
+            and type(entry.get("limit")) in (int, type(None)))
+
+
 class LaunchModelCatalog:
     """Share each desktop service's startup snapshot with standalone dashboard processes."""
 
@@ -1390,7 +1630,13 @@ class LaunchModelCatalog:
             scope = port or 0
             row = db.execute("SELECT catalog FROM snapshots WHERE port = ?", (scope,)).fetchone()
             if row:
-                return json.loads(row[0])
+                try:
+                    catalog = json.loads(row[0])
+                except (ValueError, TypeError):
+                    catalog = None
+                if isinstance(catalog, dict) and catalog and all(map(valid_catalog_entry, catalog.values())):
+                    return catalog
+                db.execute("DELETE FROM snapshots WHERE port = ?", (scope,))
             catalog = model_catalog(port, self.app_data)
             if catalog:
                 db.execute("INSERT INTO snapshots VALUES (?, ?, ?)", (scope, launch, json.dumps(catalog)))
@@ -1429,9 +1675,9 @@ def model_catalog(https_port=None, app_data=APP_DATA):
                 names = {key: entry["label"] for key, entry in catalog.items()}
                 names.update({group["id"]: group["label"] for group in groups.values()})
                 today = datetime.now(TZ).date().isoformat()
-                routes = current_at(load_book(app_data).routes, today) or {}
+                book = load_book(app_data)
                 for entry in catalog.values():
-                    route = routes.get(title_key(entry["label"]))
+                    route = book.picker_route(entry["label"], today)
                     if route and (planner := names.get(route[0])):
                         entry["aliases"] = [model_family("Orchestrator " + planner)]
                 return catalog
@@ -1455,9 +1701,10 @@ def parse_quota_groups(summary):
             if window not in ("5h", "weekly") or bucket.get("disabled"):
                 continue
             remaining = bucket.get("remainingFraction")
+            reset = bucket.get("resetTime")
             windows[window] = {"window": window, "id": bucket.get("bucketId"), "remaining": remaining if (
                 type(remaining) in (int, float) and 0 <= remaining <= 1
-            ) else None, "reset": bucket.get("resetTime")}
+            ) else None, "reset": reset if parse_reset(reset) is not None else None}
         if windows:
             groups.append({"name": name, "models": models,
                            "buckets": [windows[key] for key in ("5h", "weekly") if key in windows]})
@@ -1484,7 +1731,7 @@ def quota_snapshot(app_data=APP_DATA, https_port=None, *, sample=False, read_sco
             summary = desktop_read(info, "RetrieveUserQuotaSummary").get("response")
             if not isinstance(summary, dict):
                 continue
-            snapshot = {"available": True, "read_at": datetime.now(TZ).isoformat(timespec="seconds"),
+            snapshot = {"available": True, "read_at": datetime.now(TZ).isoformat(timespec="milliseconds"),
                         "groups": parse_quota_groups(summary)}
             if (sample or read_scope) and snapshot["groups"]:
                 try:
@@ -1499,3 +1746,26 @@ def quota_snapshot(app_data=APP_DATA, https_port=None, *, sample=False, read_sco
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     return {"available": False, "groups": []}
+
+
+def retain_quota(snapshot, previous, *, now=None):
+    """Bridge a brief host read failure without carrying readings through a reset."""
+    if snapshot["available"] or not previous or not previous.get("read_at"):
+        return snapshot
+    moment = now or datetime.now(TZ)
+    try:
+        age = moment - datetime.fromisoformat(previous["read_at"])
+        if not timedelta(0) <= age <= timedelta(minutes=2):
+            return snapshot
+    except (TypeError, ValueError):
+        return snapshot
+    groups = []
+    for group in previous["groups"]:
+        buckets = []
+        for bucket in group["buckets"]:
+            reset = parse_reset(bucket.get("reset"))
+            if reset is not None and reset > moment:
+                buckets.append(bucket)
+        if buckets:
+            groups.append({**group, "buckets": buckets})
+    return {**previous, "available": False, "stale": True, "groups": groups} if groups else snapshot

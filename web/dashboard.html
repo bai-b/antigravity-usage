@@ -23,16 +23,18 @@
         <button type="button" id="tab-sessions" data-view="sessions" role="tab" aria-selected="false" aria-controls="detail-panel" tabindex="-1">会话</button>
         <button type="button" id="tab-quota" data-view="quota" role="tab" aria-selected="false" aria-controls="detail-panel" tabindex="-1">额度</button>
       </div>
-      <button id="display-trigger" type="button" class="ghost icon" aria-label="显示设置" title="显示设置" popovertarget="display-settings">⋯</button>
-      <div id="display-settings" class="dropdown-panel" popover="auto">
-        <h2>显示设置</h2>
-        <label class="session-scope" id="composer-display-setting" hidden>底栏仅显示图标<input id="composer-icons" type="checkbox" role="switch"></label>
-        <label class="session-scope">记住看板页签与图表<input id="remember-display" type="checkbox" role="switch"></label>
-        <label class="session-scope" id="title-unread-setting" hidden>任务栏显示未查看数<input id="title-unread" type="checkbox" role="switch"></label>
-        <p class="dim" id="display-notice" role="status"></p>
+      <div class="head-tools">
+        <button id="display-trigger" type="button" class="ghost icon" aria-label="显示设置" title="显示设置" popovertarget="display-settings">⋯</button>
+        <div id="display-settings" class="dropdown-panel" popover="auto">
+          <h2>显示设置</h2>
+          <label class="session-scope" id="composer-display-setting" hidden>底栏仅显示图标<input id="composer-icons" type="checkbox" role="switch"></label>
+          <label class="session-scope">记住看板页签与图表<input id="remember-display" type="checkbox" role="switch"></label>
+          <label class="session-scope" id="title-unread-setting" hidden>任务栏显示未查看数<input id="title-unread" type="checkbox" role="switch"></label>
+          <p class="dim" id="display-notice" role="status"></p>
+        </div>
+        <button id="refresh" type="button" class="ghost icon" aria-label="刷新" title="刷新">↻</button>
+        <button id="close-dashboard" type="button" class="ghost icon" hidden aria-label="关闭用量看板" title="关闭（Esc）">×</button>
       </div>
-      <button id="refresh" type="button" class="ghost icon" aria-label="刷新" title="刷新">↻</button>
-      <button id="close-dashboard" type="button" class="ghost icon" hidden aria-label="关闭用量看板" title="关闭（Esc）">×</button>
     </div>
   </header>
 
@@ -175,7 +177,7 @@
   <details class="card daily-detail">
     <summary>每日明细</summary>
     <p class="dim" id="daily-note"></p>
-    <div class="scroll" id="daily-area"></div>
+    <div class="scroll" id="daily-area" role="region" aria-label="每日明细"></div>
   </details>
   </div>
 
@@ -184,6 +186,22 @@
       <h2 id="detail-title">调用</h2>
       <p class="dim" id="view-note"></p>
       <label class="field" id="project-sort-field" hidden>排序<select id="project-sort"><option value="total">Token</option><option value="calls">请求数</option><option value="usd">参考费用</option></select></label>
+      <button id="budget-trigger" type="button" class="ghost dropdown-trigger" popovertarget="budget-panel" hidden>项目预算</button>
+      <div id="budget-panel" class="dropdown-panel filter-menu" popover="auto">
+        <h3 id="budget-title">每周项目预算</h3>
+        <form id="budget-form" class="budget-form" aria-labelledby="budget-title">
+          <label class="field">项目<select id="budget-project" required></select></label>
+          <div class="budget-fields">
+            <label class="field">Token<input id="budget-tokens" type="number" inputmode="numeric" min="1" max="1000000000000" step="1" placeholder="可留空"></label>
+            <label class="field">API 参考费用 · USD<input id="budget-usd" type="number" inputmode="decimal" min="0.01" max="1000000000" step="0.01" placeholder="可留空"></label>
+          </div>
+          <div class="budget-actions">
+            <button id="budget-remove" type="button">清除预算</button>
+            <button class="ghost" type="submit">保存预算</button>
+          </div>
+        </form>
+        <p id="budget-status" class="dim" role="status"></p>
+      </div>
     </div>
     <section id="gemini-compare" hidden aria-labelledby="gemini-title">
       <div class="card-head">
@@ -191,7 +209,7 @@
         <label class="field">任务难度<select id="gemini-task"><option value="all">全部档位</option><option value="low">简单 · 摘要、提取</option><option value="medium">常规 · 分析、编码</option><option value="high">复杂 · 推理、多步规划</option></select></label>
       </div>
       <p class="dim" id="gemini-basis"></p>
-      <div class="scroll" id="gemini-table"></div>
+      <div class="scroll" id="gemini-table" role="region" aria-label="Gemini 模型对比表"></div>
       <p class="dim" id="gemini-source"></p>
       <h3>历史模型用量</h3>
     </section>
@@ -211,9 +229,9 @@
         <p id="comparison-status" class="dim" role="status"></p>
         <button id="comparison-clear" class="ghost" type="button" hidden>清除选择</button>
       </div>
-      <div class="scroll" id="comparison-result" hidden></div>
+      <div class="scroll" id="comparison-result" role="region" aria-label="会话对比表" hidden></div>
     </section>
-    <div class="scroll" id="table-area"></div>
+    <div class="scroll" id="table-area" role="region" aria-label="用量明细"></div>
   </section>
 
   <footer>

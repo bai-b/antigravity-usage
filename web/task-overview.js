@@ -8,7 +8,7 @@
   const overviewButton = '[data-testid="toggle-overview-panel"]';
   const statusText = {running:"运行中", busy:"运行中", background:"后台运行", waiting:"待处理",
     reply:"待回复", approval:"待批准", review:"待审阅", confirmation:"待确认",
-    canceling:"正在停止", canceled:"已取消", success:"已完成", error:"异常", limit:"达到限制", idle:"空闲"};
+    canceling:"正在停止", canceled:"已取消", interrupted:"已中断", success:"已完成", error:"异常", limit:"达到限制", idle:"空闲"};
   const running = new Set(["running","busy","background","canceling"]);
   const waiting = new Set(["waiting","reply","approval","review","confirmation"]);
   const phaseNames = {planning:"规划", implementing:"执行", compaction:"上下文压缩", checkpoint:"检查点"};
@@ -561,20 +561,55 @@
       if (key === "bookmarks") {
         request("bookmarks", {}, drawBookmarks);
       } else if (key === "outputs") {
-        request("conversation-outputs", {conversation:context.id}, ({outputs}) => {
-          if (!outputs.length) content.append(element("p", "本机会话尚无可读取的产出。", "agy-task-empty"));
-          for (const item of outputs) {
-            const file = button(item.name, async () => {
-              const outcome = await state.sendLocalAction?.("open", {path:item.path});
-              if (outcome?.error && popup.open) notice.textContent = outcome.error;
-            }, "agy-task-link");
-            file.setAttribute("data-file-uri", "file:///" + item.path.replaceAll("\\","/").split("/")
-              .map((part, i) => i ? encodeURIComponent(part) : part).join("/"));
-            file.title = item.path;
-            const row = element("article", "", "agy-task-result");
-            row.append(infoRow(file, item.source + " · " + date(item.modified)), element("p", item.path));
-            content.append(row);
+        request("conversation-outputs", {conversation:context.id}, ({outputs, current_turn}) => {
+          const heading = element("h3", "交付核对");
+          const controls = element("div", "", "agy-delivery-head");
+          const scope = element("select");
+          scope.setAttribute("aria-label", "交付范围");
+          scope.append(new Option("本轮", "current", false, current_turn != null),
+                       new Option("全部会话", "all", false, current_turn == null));
+          scope.options[0].disabled = current_turn == null;
+          controls.append(heading, scope);
+          const list = element("div");
+          content.append(controls, list);
+          const categories = [["reports","报告"],["data","数据"],["code","代码"],
+            ["evidence","验证与发布文件"],["other","其他产物"]];
+          function drawDelivery() {
+            const current = scope.value === "current";
+            const items = current ? outputs.filter(item => item.current) : outputs;
+            list.replaceChildren();
+            for (const [category, label] of categories) {
+              const matching = items.filter(item => (item.category || "other") === category);
+              if (!matching.length) continue;
+              const section = element("section", "", "agy-delivery-section");
+              section.append(element("h4", label + " " + matching.length));
+              for (const item of matching) {
+                const evidence = current ? item.current : item;
+                const file = button(item.name, async () => {
+                  const outcome = await state.sendLocalAction?.("open", {path:item.path});
+                  if (outcome?.error && popup.open) notice.textContent = outcome.error;
+                }, "agy-task-link");
+                file.setAttribute("data-file-uri", "file:///" + item.path.replaceAll("\\","/").split("/")
+                  .map((part, i) => i ? encodeURIComponent(part) : part).join("/"));
+                file.title = item.path;
+                const row = element("article", "", "agy-task-result");
+                const details = element("div", "", "agy-delivery-details");
+                details.append(element("span", [evidence.source, date(item.modified)].filter(Boolean).join(" · ")));
+                if (Number.isInteger(evidence.turn)) {
+                  details.append(button("定位原轮次", () => {
+                    popup.close();
+                    jump({id:context.id, turn:evidence.turn, ordinal:evidence.ordinal, step:evidence.step});
+                  }, "agy-delivery-origin"));
+                }
+                row.append(file, details);
+                section.append(row);
+              }
+              list.append(section);
+            }
+            if (!items.length) list.append(element("p", current ? "本轮暂无可核对的文件" : "本机会话暂无可核对的文件", "agy-task-empty"));
           }
+          scope.addEventListener("change", drawDelivery);
+          drawDelivery();
         });
       } else if (key === "usage") {
         request("model-breakdown", {conversation:context.id}, ({models, errors}) => {

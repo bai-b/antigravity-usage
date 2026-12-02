@@ -1,5 +1,5 @@
 (() => {
-const VERSION = 57;
+const VERSION = 68;
 function createDashboard(root, load, initialConversation) {
 const $ = id => root.querySelector("#" + id);
 const NS = "http://www.w3.org/2000/svg";
@@ -26,6 +26,7 @@ let wanted = initialConversation || "";
 let follow = !wanted;
 let loading = false;
 let pending = false;
+let pendingStatus = false;
 let pendingRefresh = false;
 let disposed = false;
 let metric = "total";
@@ -37,6 +38,7 @@ let windowHours = 0;
 let windowDay = false;
 let healthWindow = "24h";
 let cycleActive = false;
+let quotaGroups = [];
 let activeRange = "all";
 let appliedDates = ["", ""];
 let requestPage = 0;
@@ -45,6 +47,15 @@ const comparedSessions = new Set();
 const heatmaps = Object.fromEntries(["health", "usage-heat"].map(prefix =>
   [prefix, {page: 0, selected: new Set(), signature: "", choices: ""}]));
 const healthName = label => label || "未归属错误";
+const tableScrolls = ["daily-area", "gemini-table", "comparison-result", "table-area"].map($);
+function updateTableScrolls() {
+  for (const area of tableScrolls) {
+    if (area.clientWidth && area.scrollWidth > area.clientWidth + 1) area.tabIndex = 0;
+    else area.removeAttribute("tabindex");
+  }
+}
+const tableResize = new ResizeObserver(updateTableScrolls);
+for (const area of tableScrolls) tableResize.observe(area);
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -77,27 +88,24 @@ function tiles(items, trend) {
 }
 
 function table(headers, rows, empty) {
+  if (!rows.length) return element("p", empty, "empty");
   const head = element("thead");
   const headRow = element("tr");
-  headRow.append(...headers.map(name => element("th", name)));
+  headRow.append(...headers.map(name => {
+    const cell = element("th", name);
+    cell.scope = "col";
+    return cell;
+  }));
   head.append(headRow);
   const body = element("tbody");
-  if (!rows.length) {
+  for (const values of rows) {
     const row = element("tr");
-    const cell = element("td", empty, "empty");
-    cell.colSpan = headers.length;
-    row.append(cell);
+    row.append(...values.map(value => {
+      const cell = element("td");
+      cell.append(value);
+      return cell;
+    }));
     body.append(row);
-  } else {
-    for (const values of rows) {
-      const row = element("tr");
-      row.append(...values.map(value => {
-        const cell = element("td");
-        cell.append(value);
-        return cell;
-      }));
-      body.append(row);
-    }
   }
   const node = element("table");
   node.append(head, body);
@@ -222,7 +230,7 @@ function drawHeatmap(prefix) {
   state.page = Math.min(state.page, pages - 1);
   const to = buckets.length - state.page * size;
   const columns = buckets.slice(Math.max(0, to - size), to);
-  const key = JSON.stringify([heatMetric, columns[0], columns.at(-1), state.page, [...state.selected], data]);
+  const key = JSON.stringify([heatMetric, data?.window, hourly, columns, state.page, [...state.selected], models]);
   $(health ? "health-caption" : "chart-caption").textContent = columns.length
     ? columns[0] + " 至 " + columns.at(-1) + " · 每格一" + (hourly ? "小时" : "天") + " · 北京时间"
     : "北京时间";
@@ -256,9 +264,17 @@ function drawHeatmap(prefix) {
     button.setAttribute("aria-label", name + " · " + detail + " · 查看调用");
     attachHeatTip(button, detail + " · 点击查看调用");
     button.addEventListener("click", () => {
+      if (lastExportScope.summary !== exportScope().summary || expiredUsageScope(lastReport)) {
+        if (!loading) setStatus("当前筛选尚未同步，请刷新后查看调用", true);
+        return;
+      }
       const selected = health ? [healthName(row.label)] : [...state.selected];
       const group = selected.map(label => label === healthName("") ? "模型未知" : label);
       requestScope = {origin:health ? "health" : "usage", column, group, metric:heatMetric};
+      if (health) {
+        const current = lastReport.health;
+        Object.assign(requestScope, {window:current.window, anchor:current.as_of});
+      }
       const model = $("request-model");
       const value = group.length === 1 ? group[0] : "";
       if (value && ![...model.options].some(option => option.value === value)) model.add(new Option(value, value));
@@ -504,7 +520,8 @@ function modelName(model) {
 
 function renderQuota(report, area, note) {
   const quota = report.quota;
-  note.textContent = quota?.available ? (quota.read_at ? "同步于 " + stamp(quota.read_at) : "") : "暂未读到宿主额度";
+  note.textContent = quota?.stale ? "暂未同步 · 上次读数 " + stamp(quota.read_at)
+    : quota?.available ? (quota.read_at ? "同步于 " + stamp(quota.read_at) : "") : "暂未读到宿主额度";
   const groups = quota?.groups || [];
   if (!groups.length) {
     area.replaceChildren(element("p", "暂无模型组额度", "empty"));
@@ -520,7 +537,11 @@ function renderQuota(report, area, note) {
       const period = item.window === "5h" ? "5 小时限额" : "周限额";
       const slice = element("div", null, "quota-window");
       const head = element("div", null, "quota-window-head");
-      const fraction = item.remaining;
+      const resetAt = Date.parse(item.reset);
+      const expired = resetAt <= Date.now();
+      const fraction = expired ? null : item.remaining;
+      const low = Number.isFinite(fraction) && fraction <= .15 && resetAt > Date.now();
+      slice.toggleAttribute("data-low", low);
       head.append(element("h4", period), element("strong", pct(fraction)));
       const meter = element("progress");
       meter.max = 1;
@@ -528,16 +549,18 @@ function renderQuota(report, area, note) {
       meter.setAttribute("aria-label", `${group.name} ${period}剩余比例`);
       if (fraction == null) meter.hidden = true;
       const meta = element("div", null, "quota-window-meta");
-      meta.append(element("span", fraction == null ? "已用 —" : `已用 ${pct(1 - fraction)}`),
-        element("time", item.reset ? `重置 ${stamp(item.reset).slice(5, 16)}` : "暂无重置时间"));
+      meta.append(element("span", expired ? "等待重置同步" : fraction == null ? "已用 —" : low ? "额度偏低" : `已用 ${pct(1 - fraction)}`),
+        element("time", Number.isFinite(resetAt) ? `重置 ${stamp(item.reset).slice(5, 16)}` : "暂无重置时间"));
       const details = report.quota_detail?.[group.name]?.[item.window];
       const footer = element("div", null, "quota-window-footer");
       const viewCycle = element("button", "查看本机用量", "table-action");
       viewCycle.type = "button";
-      viewCycle.disabled = !item.reset || Date.parse(item.reset) <= Date.now();
+      viewCycle.dataset.tableFocus = `quota:${group.name}:${item.window}`;
+      viewCycle.disabled = !quotaWindowAvailable(item);
       viewCycle.hidden = viewCycle.disabled;
       viewCycle.addEventListener("click", () => {
         $("quota-group").value = group.name;
+        syncQuotaWindows();
         $("cycle").value = item.window;
         $("date-range").value = "cycle";
         setView("daily");
@@ -570,7 +593,9 @@ function drawComparison(report) {
       const cell = element("div");
       if (!item.phases.length) return "待核实";
       for (const [i, phase] of item.phases.entries()) {
-        const line = element("div", (item.composite ? (i ? "执行 " : "规划 ") : "") + charge(phase.rates?.[field]));
+        const role = phase.role === "implementing" || (!phase.role && i) ? "执行" : "规划";
+        const prefix = item.composite ? role + " " + (phase.label || phase.model || "") + " · " : "";
+        const line = element("div", prefix + charge(phase.rates?.[field]));
         line.title = phase.model || "未确认 API 型号";
         cell.append(line);
       }
@@ -583,7 +608,7 @@ function drawComparison(report) {
     return [item.label, phaseCell("input"), phaseCell("output"), item.composite ? "按阶段用量" : charge(compare(item)),
       perf, latency, num(item.calls), num(item.limit)];
   });
-  $("gemini-basis").textContent = "按思考档位筛选，单模型按示例费用从低到高排列。示例按 1 万输入、1 千输出 Token、无缓存计算。";
+  $("gemini-basis").textContent = "单模型示例按 1 万输入、1 千输出 Token、无缓存计算。Orchestrator 展示角色对应的参考价，实际按会话中记录的模型计价。";
   $("gemini-table").replaceChildren(table(["模型 / 思考档位", "输入 $/百万", "输出 $/百万", "示例费用",
     "本机输出速率", "首 Token 中位数", "本机调用", "上下文上限"], entries,
     report.gemini_comparison == null ? "正在读取模型对比…" : options.length ? "" :
@@ -599,6 +624,7 @@ function conversationCell(item, title) {
   if (!desktop?.openUsageConversation) return title;
   const button = element("button", title, "table-action");
   button.type = "button";
+  button.dataset.tableFocus = item.time ? `call:${item.id}:${item.time}:${item.model}` : `contributor:${item.id}`;
   button.addEventListener("click", () => {
     desktop.dismiss?.();
     desktop.openUsageConversation(item.id);
@@ -621,7 +647,8 @@ function renderSessionComparison(sessions) {
     return;
   }
   const elapsed = seconds => seconds == null ? "—" : seconds < 60 ? precise.format(seconds) + " 秒"
-    : Math.floor(seconds / 3600) + " 时 " + Math.floor(seconds / 60) % 60 + " 分 " + Math.floor(seconds) % 60 + " 秒";
+    : (seconds >= 3600 ? Math.floor(seconds / 3600) + " 小时 " : "") +
+      Math.floor(seconds / 60) % 60 + " 分 " + Math.floor(seconds) % 60 + " 秒";
   const rows = [
     ["模型累计生成", "model_seconds", elapsed], ["调用", "calls", num], ["Token", "total", num],
     ["API 参考费用", "usd", usd], ["缓存命中", "hit", pct], ["调用异常", "errors", num]
@@ -631,29 +658,71 @@ function renderSessionComparison(sessions) {
 }
 
 function renderTable(report, rows) {
+  const active = root.activeElement || document.activeElement;
+  const focusKey = active?.dataset.tableFocus;
+  renderTableContent(report, rows);
+  updateTableScrolls();
+  if (focusKey && !active.isConnected) {
+    const replacement = root.querySelector(`[data-table-focus="${CSS.escape(focusKey)}"]`);
+    if (replacement?.getClientRects().length) replacement.focus({preventScroll:true});
+  }
+}
+
+function renderTableContent(report, rows) {
   rows = rows || seriesOf(report);
   const area = $(view === "daily" ? "daily-area" : "table-area");
   const note = $(view === "daily" ? "daily-note" : "view-note");
   $("detail-panel").classList.toggle("quota-panel", view === "quota");
   $("project-sort-field").hidden = view !== "projects";
+  $("budget-trigger").hidden = view !== "projects" || !desktop?.sendLocalAction;
   $("request-filters").hidden = view !== "recent";
   $("usage-contributors").hidden = true;
   $("session-comparison").hidden = view !== "sessions";
   $("gemini-compare").hidden = view !== "models";
   if (view === "projects") {
-    note.textContent = "点击项目查看其用量与会话。";
-    const projects = report.projects.filter(item => item.calls);
+    const budgets = report.budget_usage || {};
+    const showBudgets = Object.keys(budgets).length > 0;
+    note.textContent = showBudgets ? "本周预算按北京时间周一 " + report.budget_week + " 起算，与上方时间筛选独立。" :
+      "点击项目查看其用量与会话。";
+    const projects = report.projects.filter(item => item.calls || budgets[item.id]);
     const sort = $("project-sort").value;
     const amounts = projects.toSorted((a, b) => (b[sort] ?? -1) - (a[sort] ?? -1));
-    area.replaceChildren(table(["项目", "请求", "Token", "参考费用", "缓存命中率"], amounts.map(item => {
+    const headers = ["项目", "请求", "Token", "参考费用", "缓存命中率"];
+    if (showBudgets) headers.push("本周预算");
+    area.replaceChildren(table(headers, amounts.map(item => {
       const button = element("button", item.name, "table-action");
       button.type = "button";
+      button.dataset.tableFocus = "project:" + item.id;
       button.addEventListener("click", () => {
         $("project").value = item.id;
         setView("sessions");
         selectProject();
       });
-      return [button, num(item.calls), num(item.total), usd(item.usd), pct(item.hit)];
+      const cells = [button, num(item.calls), num(item.total), usd(item.usd), pct(item.hit)];
+      if (showBudgets) {
+        const budget = budgets[item.id];
+        const meter = element("div", null, "budget-reading");
+        if (budget) {
+          const ratios = [];
+          for (const [key, format] of [["tokens", num], ["usd", usd]]) {
+            if (!(key in budget.limits)) continue;
+            const rate = ratio(budget[key], budget.limits[key]);
+            if (rate != null) ratios.push(rate);
+            meter.append(element("span", format(budget[key]) + " / " + format(budget.limits[key])
+              + (key === "tokens" ? " Token" : " · API 参考")));
+          }
+          const progress = Math.max(0, ...ratios);
+          if (progress >= .8) {
+            meter.dataset.tone = "warn";
+            meter.append(element("span", progress >= 1 ? "已达预算 · " + pct(progress) : "接近预算 · " + pct(progress)));
+          }
+          if (budget.limits.usd && budget.unpriced) {
+            meter.append(element("small", num(budget.unpriced) + " 次未计价", "dim"));
+          }
+        }
+        cells.push(budget ? meter : "—");
+      }
+      return cells;
     }), "当前筛选没有项目用量"));
     return;
   }
@@ -675,7 +744,7 @@ function renderTable(report, rows) {
     const query = report.requests;
     $("request-scope").hidden = !requestScope;
     $("request-scope-label").textContent = requestScope
-      ? `${requestScope.column} · ${requestScope.origin === "health" ? "健康热力图" : "用量热力图"}`
+      ? `${requestScope.column} · ${scopeChartName(requestScope)}`
         + (requestScope.group.length > 1 ? ` · ${requestScope.group.length} 个模型` : "") : "";
     if (!query) {
       area.replaceChildren(element("p", "正在读取调用明细…", "empty"));
@@ -728,6 +797,7 @@ function renderTable(report, rows) {
         const check = element("input", null, "comparison-select");
         check.type = "checkbox";
         check.value = item.id;
+        check.dataset.tableFocus = "compare:" + item.id;
         check.setAttribute("aria-label", "对比 " + item.title);
         check.checked = comparedSessions.has(item.id);
         check.disabled = comparedSessions.size === 2 && !check.checked;
@@ -741,6 +811,7 @@ function renderTable(report, rows) {
         });
         const button = element("button", item.title, "table-action");
         button.type = "button";
+        button.dataset.tableFocus = "session:" + item.id;
         button.addEventListener("click", () => {
           $("only").checked = true;
           wanted = item.id;
@@ -807,13 +878,21 @@ function draw(report) {
   const project = $("project");
   const group = $("quota-group");
   const groupName = group.value;
+  const preserveCycle = Boolean(report.period || report.cycle_unavailable);
   setOptions(project, [["全部项目", ""], ...report.projects.map(item => [item.name, item.id])]);
   project.value = report.project;
-  setOptions(group, (report.quota?.groups || []).map(item => [item.name, item.name]));
+  quotaGroups = report.quota?.groups || [];
+  const groupChoices = quotaGroups.map(item => [item.name, item.name]);
+  if (preserveCycle && groupName && !quotaGroups.some(item => item.name === groupName)) {
+    groupChoices.push([groupName, groupName]);
+  }
+  setOptions(group, groupChoices);
   if ([...group.options].some(item => item.value === groupName)) group.value = groupName;
-  $("quota-period").disabled = !group.options.length;
+  syncQuotaWindows(preserveCycle);
   const period = report.period;
-  $("quota-period-note").textContent = period ? `本机统计起点 ${stamp(period.start).slice(5, 16)}（${period.boundary === "observed-reset" ? "已观测重置" : "按重置时间回推"}）` : "";
+  const quotaNote = report.cycle_unavailable ? "当前额度周期暂不可用，等待同步或选择其他周期。"
+    : period ? `本机统计起点 ${stamp(period.start).slice(5, 16)}（${period.boundary === "observed-reset" ? "已观测重置" : "按重置时间回推"}）` : "";
+  if ($("quota-period-note").textContent !== quotaNote) $("quota-period-note").textContent = quotaNote;
   const calibration = period?.calibration;
   $("quota-sample-note").textContent = !period ? "" :
     (calibration?.equivalent_remaining_tokens != null
@@ -829,22 +908,30 @@ function draw(report) {
   $("range-note").textContent = shownDays.length ? `${shownDays[0].day} 至 ${shownDays.at(-1).day}` : "";
   $("session-trigger").title = current?.title || "选择会话";
   const avg = sum.priced ? sum.usd / sum.priced : null;
-  tiles([
+  const summaryCards = [
     ["请求次数", num(sum.calls), "已计价平均 " + usd(avg), "calls"],
     ["累计 Token", short(sum.total), `输出 ${short(sum.output)} · 缓存命中 ${pct(sum.hit)}`, "total"],
     ["API 参考费用", usd(sum.usd),
       cny(sum.cny) + " · 已计价 " + pct(ratio(sum.priced_tokens, sum.total))
         + (sum.unpriced ? " · " + num(sum.unpriced) + " 次未计入" : ""), "usd"],
-  ], seriesOf(report));
+  ];
+  if (report.cycle_unavailable) tiles(summaryCards.map(([name]) => [name, "—", ""]), []);
+  else tiles(summaryCards, seriesOf(report));
   $("tiles").children[1].title = `缓存读取 ${num(sum.cached)} · 缓存写入 ${num(sum.written)} · 缓存参考节省 ${usd(sum.savings)}`;
   $("coverage").textContent = "本机桌面端 · UTC+08:00 · " + num(report.scanned) + " 个会话库"
     + (report.range[0] ? " · " + report.range.join(" 至 ") : "")
-    + (report.unreadable ? " · " + num(report.unreadable) + " 个库暂未读到" : "");
+    + (report.shared_calls ? " · 本会话含 " + num(report.shared_calls) + " 次共享历史调用，全局汇总会去重" : "")
+    + (report.cached_unreadable ? " · " + num(report.cached_unreadable) + " 个库使用上次记录" : "")
+    + (report.unreadable > (report.cached_unreadable || 0)
+      ? " · " + num(report.unreadable - (report.cached_unreadable || 0)) + " 个库暂未读到" : "");
   $("pricing").textContent = (report.fx.pending
     ? "正在更新历史汇率，暂用本地记录。"
     : !report.fx.available ? "暂未获取历史汇率，人民币金额留空。"
     : (report.fx.fallback ? "汇率接口不可用，已按离线兜底汇率折算；" : "")
       + "参考费用为 API 等值估算，未匹配公开价格的模型仍计入 Token 总量。");
+  if (!report.fx.pending && report.fx.available && sum.converted < sum.priced) {
+    $("pricing").textContent += " " + num(sum.priced - sum.converted) + " 次调用缺少历史汇率，人民币合计仅含已换算金额。";
+  }
   const sources = Object.values(report.price_sources || {});
   const sourcesLine = $("pricing-sources");
   sourcesLine.hidden = !sources.length;
@@ -865,16 +952,24 @@ function draw(report) {
   renderTable(report, rows);
 }
 
+function scopeChartName(scope) {
+  if (scope.origin !== "health") return "用量热力图";
+  const window = {"24h":"最近 24 小时", month:"本月", all:"全部"}[scope.window];
+  return window ? "健康热力图 · " + window : "健康热力图";
+}
+
 function dashboardFilters() {
+  const scope = view === "recent" ? requestScope : null;
   return {start: appliedDates[0], end: appliedDates[1], conversation: follow ? "" : wanted,
-    only: $("only").checked, hours: windowHours, day: windowDay, health_window: healthWindow,
+    only: $("only").checked, hours: windowHours, day: windowDay, health_window: scope?.window || healthWindow,
     project: $("project").value, cycle: cycleActive ? $("cycle").value : "", quota_group: cycleActive ? $("quota-group").value : "",
     comparison_view: view === "models", sessions_view: view === "sessions",
     request_view: view === "recent", quota_view: view === "quota", request_model: view === "recent" ? $("request-model").value : "",
     request_status: view === "recent" ? $("request-status").value : "", request_page: view === "recent" ? requestPage : 0,
-    request_origin: view === "recent" ? requestScope?.origin || "" : "",
-    request_bucket: view === "recent" ? requestScope?.column || "" : "",
-    request_group: view === "recent" && requestScope ? JSON.stringify(requestScope.group) : ""};
+    request_origin: scope?.origin || "",
+    request_bucket: scope?.column || "",
+    request_group: scope ? JSON.stringify(scope.group) : "",
+    request_anchor: scope?.anchor || ""};
 }
 
 function setStatus(text, visible = false) {
@@ -884,13 +979,16 @@ function setStatus(text, visible = false) {
 
 function exportScope() {
   const {request_page, comparison_view, sessions_view, quota_view, request_view, request_model,
-    request_status, request_origin, request_bucket, request_group, ...filters} = dashboardFilters();
-  return {summary:JSON.stringify(filters), calls:JSON.stringify([request_model, request_status, request_origin, request_bucket, request_group])};
+    request_status, request_origin, request_bucket, request_group, request_anchor, ...filters} = dashboardFilters();
+  return {summary:JSON.stringify(filters),
+    calls:JSON.stringify([request_model, request_status, request_origin, request_bucket, request_group, request_anchor])};
 }
 
 async function update(showStatus = true, force = false) {
   if (loading) {
-    pending ||= showStatus;
+    if (showStatus) setStatus("正在读取…", true);
+    pending = true;
+    pendingStatus ||= showStatus;
     pendingRefresh ||= force;
     return;
   }
@@ -909,14 +1007,17 @@ async function update(showStatus = true, force = false) {
     lastExportScope = exportScope();
     setStatus("更新于 " + stamp(new Date().toISOString()));
   } catch (error) {
-    if (current()) setStatus((lastReport ? "刷新失败 · " : "读取失败 · ") + error.message, true);
+    const reason = error.name === "TimeoutError" ? "本机用量服务未响应，请刷新重试" : error.message;
+    if (current()) setStatus((lastReport ? "刷新失败 · " : "读取失败 · ") + reason, true);
   } finally {
     loading = false;
-    if ((pending || pendingRefresh) && !disposed) {
+    if (pending && !disposed) {
+      const show = pendingStatus;
       const refresh = pendingRefresh;
       pending = false;
+      pendingStatus = false;
       pendingRefresh = false;
-      update(true, refresh);
+      update(show, refresh);
     }
   }
 }
@@ -930,9 +1031,14 @@ function selectProject() {
   update();
 }
 $("project").addEventListener("change", selectProject);
-for (const field of [$("request-model"), $("request-status"), $("quota-group"), $("cycle")]) {
+for (const field of [$("request-model"), $("request-status"), $("cycle")]) {
   field.addEventListener("change", () => { requestPage = 0; update(); });
 }
+$("quota-group").addEventListener("change", () => {
+  syncQuotaWindows();
+  requestPage = 0;
+  update();
+});
 $("request-back").addEventListener("click", () => { requestPage -= 1; update(); });
 $("request-next").addEventListener("click", () => { requestPage += 1; update(); });
 $("request-clear-scope").addEventListener("click", () => {
@@ -1015,6 +1121,7 @@ if (window.__agyUsageStatus?.sendLocalAction) {
   });
 }
 $("only").addEventListener("change", () => {
+  requestPage = 0;
   heatmaps["usage-heat"].page = heatmaps.health.page = 0;
   update();
 });
@@ -1067,13 +1174,17 @@ function setView(next) {
   if (view !== "daily") {
     $("detail-panel").setAttribute("aria-labelledby", active.id);
     $("detail-title").textContent = active.textContent;
+    $("table-area").setAttribute("aria-label", active.textContent + "明细");
   }
 }
 viewTabs.forEach(button => button.addEventListener("click", () => {
   setView(button.dataset.view);
-  if (lastReport && view === "daily") draw(lastReport);
-  else if (lastReport) renderTable(lastReport);
-  if (["recent", "quota", "models", "sessions"].includes(view) || loading) update();
+  const scope = exportScope();
+  const matchesFilters = lastReport && lastExportScope.summary === scope.summary &&
+    (view !== "recent" || lastExportScope.calls === scope.calls);
+  if (matchesFilters && view === "daily") draw(lastReport);
+  else if (matchesFilters) renderTable(lastReport);
+  if (!matchesFilters || ["recent", "quota", "models", "sessions"].includes(view) || loading) update();
 }));
 $("views").addEventListener("keydown", event => {
   const i = viewTabs.indexOf(event.target);
@@ -1092,6 +1203,30 @@ $("views").addEventListener("keydown", event => {
 });
 $("project-sort").addEventListener("change", () => { if (lastReport) renderTable(lastReport); });
 $("gemini-task").addEventListener("change", () => { if (lastReport) drawComparison(lastReport); });
+function quotaWindowAvailable(bucket, now = Date.now()) {
+  const remaining = Date.parse(bucket.reset) - now;
+  return remaining > 0 && remaining <= (bucket.window === "5h" ? 5 : 7 * 24) * 3600000;
+}
+
+function syncQuotaWindows(preserve = false) {
+  const now = Date.now();
+  const live = bucket => quotaWindowAvailable(bucket, now);
+  const activeGroups = quotaGroups.filter(group => group.buckets.some(live));
+  const select = $("quota-group");
+  const current = select.value;
+  for (const option of select.options) option.disabled = !activeGroups.some(group => group.name === option.value);
+  if (!preserve && !activeGroups.some(group => group.name === current)) select.value = activeGroups[0]?.name || "";
+  select.disabled = !activeGroups.length;
+  $("quota-period").disabled = !activeGroups.length;
+  const buckets = activeGroups.find(group => group.name === select.value)?.buckets || [];
+  const control = $("cycle");
+  const selected = control.value;
+  for (const option of control.options) option.disabled = !buckets.some(bucket => bucket.window === option.value && live(bucket));
+  const supported = [...control.options].filter(option => !option.disabled);
+  if (!preserve && !supported.some(option => option.value === selected)) control.value = supported[0]?.value || "";
+  control.disabled = !supported.length;
+}
+
 function chooseRange() {
   const range = $("date-range").value;
   $("custom-range").hidden = range !== "custom";
@@ -1099,6 +1234,7 @@ function chooseRange() {
     [$("start").value, $("end").value] = appliedDates;
     return;
   }
+  if (range === "cycle") syncQuotaWindows();
   applyRange(range);
   setDateBounds(range);
   update();
@@ -1129,6 +1265,68 @@ function setDateBounds(range) {
 }
 $("date-range").addEventListener("change", chooseRange);
 
+if (desktop?.sendLocalAction) {
+  const panel = $("budget-panel");
+  const form = $("budget-form");
+  const project = $("budget-project");
+  const status = $("budget-status");
+  const save = form.querySelector("button[type=submit]");
+  let busy = false;
+  let savedBudget;
+  function showBudget() {
+    const budget = savedBudget?.project === project.value ? savedBudget.limits : lastReport?.budget_usage?.[project.value]?.limits;
+    $("budget-tokens").value = budget?.tokens ?? "";
+    $("budget-usd").value = budget?.usd ?? "";
+    $("budget-remove").disabled = !budget || !Object.keys(budget).length || busy;
+    save.disabled = !project.value || busy;
+  }
+  panel.addEventListener("toggle", event => {
+    if (event.newState !== "open") return;
+    const projects = (lastReport?.projects || []).filter(item =>
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item.id));
+    const selected = $("project").value || project.value;
+    setOptions(project, projects.length ? projects.map(item => [item.name, item.id]) : [["暂无项目", ""]]);
+    if ([...project.options].some(option => option.value === selected)) project.value = selected;
+    status.textContent = "";
+    showBudget();
+  });
+  project.addEventListener("change", () => { status.textContent = ""; showBudget(); });
+  async function saveBudget(limits) {
+    if (!project.value || busy) return;
+    busy = true;
+    $("budget-remove").disabled = save.disabled = true;
+    status.textContent = "正在保存…";
+    const id = project.value;
+    try {
+      const result = await desktop.sendLocalAction("sidebar-settings", {kind:"project-budget", key:id, budget:limits});
+      if (result?.error) { status.textContent = result.error; return; }
+      savedBudget = {project:id, limits};
+      status.textContent = Object.keys(limits).length ? "已保存本周预算" : "已清除预算";
+      update(true, true);
+    } catch { status.textContent = "暂时无法保存项目预算"; }
+    finally {
+      busy = false;
+      const latest = savedBudget?.project === project.value ? savedBudget.limits : lastReport?.budget_usage?.[project.value]?.limits;
+      $("budget-remove").disabled = !Object.keys(latest || {}).length;
+      save.disabled = !project.value;
+    }
+  }
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const limits = {};
+    for (const [id, key] of [["budget-tokens","tokens"], ["budget-usd","usd"]]) {
+      const input = $(id);
+      if (input.value) limits[key] = input.valueAsNumber;
+    }
+    if (Object.keys(limits).length) saveBudget(limits);
+    else {
+      status.textContent = "请填写至少一项预算";
+      $("budget-tokens").focus();
+    }
+  });
+  $("budget-remove").addEventListener("click", () => saveBudget({}));
+}
+
 function currentPreset() {
   const filters = dashboardFilters();
   return {range:activeRange, start:filters.start, end:filters.end, project:filters.project, conversation:filters.conversation,
@@ -1152,6 +1350,7 @@ function applyPreset(preset) {
   project.value = preset.project || "";
   $("date-range").value = preset.range;
   if (preset.range === "cycle") $("quota-group").value = preset.quota;
+  syncQuotaWindows();
   selectValue($("cycle"), preset.cycle);
   $("custom-range").hidden = preset.range !== "custom";
   applyRange(preset.range);
@@ -1239,6 +1438,12 @@ if (desktop?.sendLocalAction) {
   });
 }
 
+function expiredUsageScope(report) {
+  const now = Date.now();
+  return (report?.period && Date.parse(report.period.end) <= now)
+    || (report?.day_mode && Date.parse(report.valid_until) <= now);
+}
+
 function makeExport() {
   const scope = exportScope();
   if (!lastReport || lastExportScope.summary !== scope.summary ||
@@ -1246,27 +1451,36 @@ function makeExport() {
     throw new Error("等当前筛选加载完成后再导出");
   }
   const report = lastReport;
+  const healthDrill = view === "recent" && requestScope?.origin === "health";
+  if (report.cycle_unavailable && !healthDrill) {
+    throw new Error("当前额度周期暂不可用，请等同步后再导出");
+  }
+  if (!healthDrill && expiredUsageScope(report)) {
+    throw new Error(report.period ? "这个额度周期已重置，请等新周期同步后再导出" : "日期已切换，请等当天数据同步后再导出");
+  }
   const selected = view === "daily" && chartMode === "heat" ? heatmaps["usage-heat"].selected : new Set();
   let dates = view === "recent" ? report.requests?.export_days : seriesOf(report);
   if (selected.size) {
     const models = report.usage_heatmap.models.filter(model => selected.has(model.label));
     dates = dates.map(row => {
       const points = models.map(model => model.cells[row.day]).filter(Boolean);
-      return {day:row.day, ...Object.fromEntries(["calls", "total", "usd", "cny", "unpriced"].map(key => {
+      return {day:row.day, ...Object.fromEntries(["calls", "total", "usd", "cny", "unpriced", "priced", "converted"].map(key => {
         const values = points.map(point => point[key]).filter(value => value != null);
         return [key, values.length ? values.reduce((sum, value) => sum + value, 0) : null];
       }))};
     });
   }
   if (!dates?.some(row => row.calls)) throw new Error("当前筛选没有可导出的记录");
+  const now = Date.now();
   const quota = (report.quota?.groups || []).flatMap(group => group.buckets.map(bucket => ({
     name:group.name, period:bucket.window === "weekly" ? "周额度" : "5 小时",
-    remaining:bucket.remaining, reset:bucket.reset
+    remaining:Date.parse(bucket.reset) <= now ? null : bucket.remaining, reset:bucket.reset
   })));
   const project = $("project").selectedOptions[0]?.textContent || "全部项目";
   const session = $("only").checked ? report.sessions.find(item => item.id === report.selected)?.title || "所选会话" : "全部会话";
   const filters = [project, session, ...selected];
-  if (report.period) filters.push(report.period.group + " · " + (report.period.window === "weekly" ? "周额度周期" : "5 小时周期"));
+  if (healthDrill) filters.push(scopeChartName(requestScope));
+  else if (report.period) filters.push(report.period.group + " · " + (report.period.window === "weekly" ? "周额度周期" : "5 小时周期"));
   if (view === "recent") {
     const model = $("request-model").value;
     const status = $("request-status").selectedOptions[0]?.textContent;
@@ -1274,6 +1488,8 @@ function makeExport() {
     if ($("request-status").value) filters.push(status);
     if (requestScope?.group.length > 1) filters.push(requestScope.group.join("、"));
   }
+  const missingFx = dates.reduce((count, row) => count + (row.priced ?? 0) - (row.converted ?? 0), 0);
+  if (missingFx > 0) filters.push(num(missingFx) + " 次已计价调用缺少历史汇率");
   const range = [dates[0].day, dates.at(-1).day].filter((value, i, list) => i === 0 || value !== list[0]).join(" 至 ");
   return {dates, quota, filters, range, readAt:report.quota?.read_at,
     kind:view === "recent" ? "调用明细汇总" : "用量汇总"};
@@ -1360,6 +1576,7 @@ if (desktop?.setDisplay) {
     setView(desktop.display.view);
   }
 } else $("display-trigger").hidden = true;
+drawUsageChart();
 update();
 const timer = setInterval(() => {
   if (!document.hidden) {
@@ -1367,7 +1584,12 @@ const timer = setInterval(() => {
     update(false);
   }
 }, 15000);
-return {dispose() { disposed = true; clearInterval(timer); if (desktop) desktop.displayNotice = undefined; }};
+return {dispose() {
+  disposed = true;
+  clearInterval(timer);
+  tableResize.disconnect();
+  if (desktop) desktop.displayNotice = undefined;
+}};
 }
 
 if (window.__agyUsageStatus) {
@@ -1379,7 +1601,7 @@ if (window.__agyUsageStatus) {
       day: filters.day ? "1" : "0", comparison_view: filters.comparison_view ? "1" : "0",
       sessions_view: filters.sessions_view ? "1" : "0", request_view: filters.request_view ? "1" : "0",
       quota_view: filters.quota_view ? "1" : "0", refresh: force ? "1" : "0", fx: "1"});
-    const response = await fetch("data?" + query);
+    const response = await fetch("data?" + query, {signal:AbortSignal.timeout(25000)});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
     return data;

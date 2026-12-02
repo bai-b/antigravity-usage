@@ -18,13 +18,18 @@
   function fileLink(href) {
     if (!drivePath.test(href) && !/^file:\/\//i.test(href)) return null;
     try {
-      const url = new URL(drivePath.test(href) ? "file:///" + href.replaceAll("\\", "/") : href);
-      if (url.host) return null;
-      let path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, "$1");
+      let path = href.replaceAll("\\", "/");
+      let fragment = "";
+      if (!drivePath.test(href)) {
+        const url = new URL(href);
+        if (url.host) return null;
+        path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, "$1");
+        fragment = url.hash.slice(1);
+      }
       if (drivePath.test(path)) {
         const line = path.match(/:(\d+)(?::\d+)?$/);
         if (line) path = path.slice(0, line.index);
-        return {path, fragment: url.hash.slice(1) || (line ? "L" + line[1] : "")};
+        return {path, fragment: fragment || (line ? "L" + line[1] : "")};
       }
     } catch {
       return null;
@@ -50,14 +55,22 @@
       const id = ++actionId;
       pending = {id, resolve};
       state.fileAction = {id, action, ...file};
+      // The Save As dialog can stay open while the user chooses a destination.
+      if (action !== "save") {
+        const timeout = AbortSignal.timeout(action === "update-install" ? 120000 : action === "inspect" ? 10000 : 30000);
+        const listener = () => state.finishFileAction({id, error: "本机服务未响应，请确认操作结果后重试。"});
+        pending.cleanup = () => timeout.removeEventListener("abort", listener);
+        timeout.addEventListener("abort", listener, {once:true});
+      }
     });
   }
   state.sendLocalAction = request;
 
   state.finishFileAction = result => {
     if (result.id !== pending?.id) return;
-    const {resolve} = pending;
+    const {resolve, cleanup} = pending;
     pending = undefined;
+    cleanup?.();
     state.fileAction = null;
     resolve(result);
   };

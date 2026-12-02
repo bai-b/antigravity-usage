@@ -1,6 +1,6 @@
 """Local task, transcript and artifact details used by the desktop overview."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from datetime import datetime
 import json
@@ -13,14 +13,14 @@ from urllib.parse import unquote, urlsplit
 
 from file_actions import local_path
 from pricing import load_book
-from usage import (APP_DATA, UUID, Usage, attribute_missing_models, count_tokens, message,
+from usage import (APP_DATA, UUID, Usage, count_tokens, message,
                    nested, readonly, reference_total, seconds)
 
 
 BOOKMARK_LOCK = Lock()
 OUTPUT_TYPES = {".md", ".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".tsv", ".png", ".jpg",
                 ".jpeg", ".svg", ".webp", ".html", ".sql", ".json", ".patch", ".diff",
-                ".py", ".js", ".ps1", ".txt", ".parquet", ".zip"}
+                ".py", ".js", ".ps1", ".txt", ".parquet", ".zip", ".log", ".ipynb", ".yaml", ".yml"}
 FILE_LINK = re.compile(r"\]\((file://[^)\r\n]+)\)", re.I)
 VISIBLE_STEPS = {"USER_INPUT", "PLANNER_RESPONSE"}
 
@@ -194,10 +194,27 @@ def bookmarks(app_data, request):
         return {"bookmarks": valid}
 
 
+def output_category(path):
+    if path.suffix.lower() == ".log" or re.search(
+        r"(?i)\b(?:tests?|audit|verify|validation|backtest|replay|release|deploy)\b|回测|核验|验收|部署|发布",
+        path.stem.replace("_", " ").replace("-", " "),
+    ):
+        return "evidence"
+    if path.suffix.lower() in (".csv", ".tsv", ".parquet", ".xlsx", ".json"):
+        return "data"
+    if path.suffix.lower() in (".sql", ".py", ".js", ".ps1", ".ipynb", ".patch", ".diff", ".yaml", ".yml"):
+        return "code"
+    if path.suffix.lower() in (".pdf", ".md", ".docx", ".pptx", ".txt", ".html"):
+        return "reports"
+    return "other"
+
+
 def outputs_and_turns(app_data, conversation):
     turns, paths = deque(maxlen=100), {}
+    indexes = turn_indexes(app_data, conversation)
+    ordinals = {step: i for i, step in enumerate(indexes)}
 
-    def add(value, source):
+    def add(value, source, step=None):
         if not isinstance(value, str):
             return
         try:
@@ -209,8 +226,13 @@ def outputs_and_turns(app_data, conversation):
             path = local_path(value)
             if path is not None and path.suffix.lower() in OUTPUT_TYPES and path.is_file():
                 key = str(path)
-                if key not in paths or source != "回复链接":
-                    paths[key] = {"name": path.name, "path": key, "source": source, "modified": path.stat().st_mtime}
+                entry = paths.setdefault(key, {"name": path.name, "path": key, "category": output_category(path),
+                                               "modified": path.stat().st_mtime, "evidence": {}})
+                ordinal = bisect_right(indexes, step) - 1 if step is not None else -1
+                turn = indexes[ordinal] if ordinal >= 0 else None
+                prior = entry["evidence"].get(turn)
+                if prior is None or source in ("文件写入", "文件修改"):
+                    entry["evidence"][turn] = {"turn": turn, "ordinal": ordinals.get(turn), "step": step, "source": source}
         except (OSError, RuntimeError, ValueError):
             return
 
@@ -222,16 +244,16 @@ def outputs_and_turns(app_data, conversation):
                 turns.append({"turn": row["step_index"], "title": title[:120], "date": row.get("created_at")})
         elif kind == "PLANNER_RESPONSE":
             for match in FILE_LINK.finditer(visible_text(row)):
-                add(match[1], "回复链接")
+                add(match[1], "回复链接", row["step_index"])
     try:
         with readonly(app_data / "conversations" / (conversation + ".db")) as db:
-            for raw, in db.execute("SELECT metadata FROM steps WHERE step_type=132 AND status=3 "
+            for idx, raw in db.execute("SELECT idx,metadata FROM steps WHERE step_type=132 AND status=3 "
                                    "AND coalesce(length(error_details),0)=0 "
                                    "AND (instr(metadata,?)>0 OR instr(metadata,?)>0 OR instr(metadata,?)>0) ORDER BY idx",
                                    (b"write_file", b"edit_file", b"replace_file_content")):
                 name, args = tool_call(raw)
                 if name in {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content"}:
-                    add(args.get("Path") or args.get("TargetFile"), "文件写入" if name == "write_file" else "文件修改")
+                    add(args.get("Path") or args.get("TargetFile"), "文件写入" if name == "write_file" else "文件修改", idx)
     except sqlite3.Error:
         pass
     base = app_data / "brain" / conversation
@@ -241,9 +263,15 @@ def outputs_and_turns(app_data, conversation):
                 add(str(path), "会话产物")
         except OSError:
             pass
-    ordinals = {step: i for i, step in enumerate(turn_indexes(app_data, conversation))}
+    latest = indexes[-1] if indexes else turns[-1]["turn"] if turns else None
+    outputs = []
+    for entry in paths.values():
+        evidence = entry.pop("evidence")
+        latest_evidence = max(evidence.values(), key=lambda item: item["step"] if item["step"] is not None else -1)
+        outputs.append({**entry, **latest_evidence, "current": evidence.get(latest) if latest is not None else None})
+    outputs.sort(key=lambda row: (row["current"] is not None, row["step"] or -1, row["modified"]), reverse=True)
     return {"turns": [{**item, "ordinal": ordinals.get(item["turn"])} for item in reversed(turns)],
-            "outputs": sorted(paths.values(), key=lambda row: -row["modified"])[:80]}
+            "outputs": outputs[:100], "current_turn": latest}
 
 
 def model_breakdown(app_data, conversation, catalog):
@@ -253,8 +281,10 @@ def model_breakdown(app_data, conversation, catalog):
         rows = usage.read_conversation(path)
     except FileNotFoundError:
         rows = []
-    attribute_missing_models(rows)
     book = load_book(app_data)
+    catalog = catalog or {}
+    group_names = {entry["group"]["id"]: entry["group"]["label"]
+                   for entry in catalog.values() if entry.get("group")}
     grouped = defaultdict(list)
     for row in rows:
         phase = book.route_phase(row)
@@ -262,8 +292,9 @@ def model_breakdown(app_data, conversation, catalog):
         grouped[(phase, key or row["model"])].append(row)
     result = []
     for (phase, model), items in grouped.items():
-        entry = (catalog or {}).get(model) or {}
-        label = entry.get("label") or (items[-1]["label"] if items[-1].get("_response_model") else model)
+        labels = {row["label"] for row in items if row.get("_response_model")}
+        label = (group_names.get(model) or catalog.get(model, {}).get("label")
+                 or (next(iter(labels)) if len(labels) == 1 else model))
         result.append({"phase": phase, "model": label, "calls": len(items),
                        "tokens": sum(map(count_tokens, items)), "usd": reference_total(items, book),
                        "seconds": sum(row["seconds"] or 0 for row in items)})

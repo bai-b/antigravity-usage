@@ -180,10 +180,23 @@ def same_runtime(installed, incoming):
     return fingerprints(installed) == fingerprints(incoming)
 
 
+def payload_files(folder):
+    files = sorted(file for file in folder.rglob("*") if file.is_file()
+                   and file.relative_to(folder).parts[0] not in {"runtime", MARKER})
+    return [*files, folder / MARKER]
+
+
+def matches_payload(incoming):
+    for source in payload_files(incoming):
+        target = DESTINATION / source.relative_to(incoming)
+        if (target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(DESTINATION.resolve())
+                or source.read_bytes() != target.read_bytes()):
+            return False
+    return True
+
+
 def update_plugin_files(incoming, backup, updated):
-    files = sorted(file for file in incoming.rglob("*") if file.is_file()
-                   and file.relative_to(incoming).parts[0] not in {"runtime", MARKER})
-    for source in [*files, incoming / MARKER]:
+    for source in payload_files(incoming):
         relative = source.relative_to(incoming)
         target = DESTINATION / relative
         if target.is_symlink() or not target.resolve().is_relative_to(DESTINATION.resolve()):
@@ -226,11 +239,6 @@ def stage_plugin(stage, version):
 def install():
     version = json.loads((SOURCE / "plugin.json").read_text(encoding="utf-8"))["version"]
     check_destination()
-    if (DESTINATION / MARKER).exists() and (DESTINATION / MARKER).read_text(encoding="ascii") == version:
-        save_settings(True)
-        manage_sidecar("ENABLE")
-        ensure_debug_port()
-        return
     PLUGINS.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".agy-usage-setup-", dir=CONFIG) as directory:
         scratch = Path(directory).resolve()
@@ -240,6 +248,11 @@ def install():
         stage_plugin(incoming, version)
         had_existing = DESTINATION.exists()
         reuse_runtime = had_existing and same_runtime(DESTINATION / "runtime", incoming / "runtime")
+        if reuse_runtime and (DESTINATION / MARKER).read_bytes() == (incoming / MARKER).read_bytes() and matches_payload(incoming):
+            save_settings(True)
+            manage_sidecar("ENABLE")
+            ensure_debug_port()
+            return
         updated = []
         moved_incoming = False
         try:
