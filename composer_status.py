@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from functools import lru_cache
+from hashlib import sha256
 import json
 import logging
 import math
@@ -36,7 +37,7 @@ except ImportError:  # older installs ship without the self-heal module
 
 from usage import (APP_DATA, LOOPBACK, ROOT, TZ, UUID, Usage, catalog_limit, catalog_selection, checkpoint_indexes, conversation_projects,
                    count_tokens, executor_runs, latest_usd_cny, message, LaunchModelCatalog, model_family, model_label, nested,
-                   quota_snapshot, quotas_by_model, read_number, readonly, reference_total, report_options, retain_quota,
+                   quota_refresh_delay, quota_snapshot, quotas_by_model, read_number, readonly, reference_total, report_options, retain_quota,
                    seconds, wire_fields)
 
 
@@ -47,7 +48,7 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 89
+BAR_VERSION = 96
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
 HTML = (WEB / "dashboard.html").read_text(encoding="utf-8").split("<body>", 1)[1].split("</body>", 1)[0]
 ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),
@@ -459,16 +460,36 @@ def project_budgets(data):
     return valid
 
 
+def project_view(data):
+    if not isinstance(data, dict):
+        return {}
+    view = {}
+    if type(data.get("expanded")) is bool:
+        view["expanded"] = data["expanded"]
+    if type(data.get("limit")) is int and data["limit"] in SIDEBAR_LIMITS:
+        view["limit"] = data["limit"]
+    if isinstance(data.get("lastSession"), str) and UUID.fullmatch(data["lastSession"]):
+        view["lastSession"] = data["lastSession"]
+    if isinstance(data.get("pins"), list):
+        view["pins"] = list(dict.fromkeys(cid for cid in data["pins"][:64]
+                                         if isinstance(cid, str) and UUID.fullmatch(cid)))
+    return view
+
+
 def sidebar_settings():
     try:
         data = json.loads(SIDEBAR_FILE.read_bytes())
+        views = data.get("projectViews")
         return {key: [item for item in data.get(key, []) if isinstance(item, str) and UUID.fullmatch(item)][:64]
                 for key in ("projects", "sessions")} | {"limit": data["limit"] if data.get("limit") in SIDEBAR_LIMITS else 6,
                                                         "display": display_options(data.get("display")),
                                                         "presets": filter_presets(data.get("presets")),
-                                                        "budgets": project_budgets(data.get("budgets"))}
+                                                        "budgets": project_budgets(data.get("budgets")),
+                                                        "projectViews": {key: cleaned for key, value in views.items()
+                                                                         if UUID.fullmatch(key) and (cleaned := project_view(value))}
+                                                        if isinstance(views, dict) else {}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        return {"projects": [], "sessions": [], "limit": 6, "display": {}, "presets": {}, "budgets": {}}
+        return {"projects": [], "sessions": [], "limit": 6, "display": {}, "presets": {}, "budgets": {}, "projectViews": {}}
 
 
 def sidebar_change(request):
@@ -477,6 +498,29 @@ def sidebar_change(request):
         kind, key = request.get("kind"), request.get("key")
         if kind == "limit" and type(key) is int and key in SIDEBAR_LIMITS:
             data["limit"] = key
+        elif kind in ("project-view", "project-session-pin") and isinstance(key, str) and UUID.fullmatch(key):
+            views = data["projectViews"]
+            current = views.get(key, {})
+            if kind == "project-view":
+                patch = project_view(request.get("view"))
+                patch.pop("pins", None)
+                if not patch:
+                    return {"error": "无法保存项目会话设置。"}
+                if all(current.get(name) == value for name, value in patch.items()):
+                    return {"settings": data}
+                views[key] = current | patch
+            else:
+                cid = request.get("session")
+                if not isinstance(cid, str) or not UUID.fullmatch(cid):
+                    return {"error": "无法识别项目会话。"}
+                pins = current.get("pins", [])
+                if cid in pins:
+                    pins.remove(cid)
+                elif len(pins) < 64:
+                    pins.append(cid)
+                else:
+                    return {"error": "该项目已置顶 64 个会话。"}
+                views[key] = current | {"pins": pins}
         elif kind == "display" and (patch := display_options(key)):
             data["display"].update(patch)
         elif kind == "preset-save" and (preset := filter_presets({key: request.get("filters")} if isinstance(key, str) else {})):
@@ -677,14 +721,15 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
     if not UUID.fullmatch(conversation):
         return {"reference_usd": 0, "compactions": 0, **active_context([], selected, catalog, window_mode)}
     path = usage.app_data / "conversations" / (conversation + ".db")
+    cached_stats = getattr(usage, "step_stats", {})
+    usage.step_stats = cached_stats
     try:
         rows = usage.read_conversation(path, context=True)
     except FileNotFoundError:
+        cached_stats.pop(path, None)
         rows = []
     except (OSError, ValueError, sqlite3.Error, OverflowError):
         return {}
-    cached_stats = getattr(usage, "step_stats", {})
-    usage.step_stats = cached_stats
     stats = {}
     prices = load_book(usage.app_data)
     if path in usage.cached:
@@ -789,7 +834,7 @@ def poll(guard):
         if force or time.monotonic() >= expires:
             current = quota_snapshot(https_port=port, sample=True)
             snapshot = retain_quota(current, previous)
-            quota_cache[port] = (time.monotonic() + (60 if current["available"] else 10), snapshot)
+            quota_cache[port] = (time.monotonic() + quota_refresh_delay(current), snapshot)
             return snapshot
         return retain_quota({"available": False, "groups": []}, previous) if previous.get("stale") else previous
 
@@ -823,6 +868,8 @@ def poll(guard):
     display_settings = sidebar_settings()["display"]
     had_windows, last_rate_request = False, time.monotonic()
     cached_sessions = {}
+    last_visits = {}
+    catalog_revisions = {}
     warmed = False
     attached = False
     detached = False
@@ -877,6 +924,7 @@ def poll(guard):
             for key in list(connections.keys() - targets.keys()):
                 connections.pop(key).close()
                 sent_sidebar.pop(key, None)
+                last_visits.pop(key, None)
                 request = requests.pop(key, None)
                 if request:
                     request[2].cancel()
@@ -915,11 +963,34 @@ def poll(guard):
                     port = int(authority.rsplit(":", 1)[-1])
                     if launch[1] != catalogs.launch:
                         quota_cache.clear()
+                        catalog_revisions.clear()
                     catalog = catalogs.get(launch[1], port)
+                    revision = catalog_revisions.get(port)
+                    if revision is None or revision[0] is not catalog:
+                        signature = sha256(json.dumps(catalog, sort_keys=True).encode()).hexdigest()[:8] if catalog else ""
+                        revision = catalog, {"version": signature, "count": sum(item.get("selectable") is True
+                                                                               for item in catalog.values())}
+                        catalog_revisions[port] = revision
                     snapshot = read_quota(port)
                     quotas = quotas_by_model(snapshot["groups"], {item["model"] for item in probe["inputs"]}, catalog)
                     if snapshot.get("stale"):
                         quotas = {label: dict(quota, stale_at=snapshot["read_at"]) for label, quota in quotas.items()}
+                    visit = probe.get("currentSession")
+                    if visit is None:
+                        last_visits.pop(key, None)
+                    elif sidebar and isinstance(visit, str) and visit != last_visits.get(key):
+                        entry = next((item for item in sidebar["sessions"] if item["id"] == visit), None)
+                        if entry and UUID.fullmatch(entry["project"]):
+                            try:
+                                saved = sidebar_change({"kind":"project-view", "key":entry["project"],
+                                                        "view":{"lastSession": visit}})
+                                if "settings" in saved:
+                                    sidebar = dict(sidebar, settings=saved["settings"])
+                                    last_visits[key] = visit
+                            except OSError:
+                                LOG.debug("Could not remember project session", exc_info=True)
+                        elif entry or not visit:
+                            last_visits[key] = visit
                     if not warmed:
                         warmed = True
                         warm = dict(start="", end="", conversation=next((item["id"] for item in probe["inputs"]), ""),
@@ -986,6 +1057,9 @@ def poll(guard):
                                "activity": {k: v for k, v in activity.items() if k not in {"sessions", "children"}} if activity else None,
                                "children": {item["id"]: activity["children"].get(item["id"], []) for item in sessions} if activity else {},
                                "fileResult": file_result, "display": display_settings, "displayReceipt": display_receipt,
+                               "diagnostic": {"catalog": revision[1], "available": snapshot["available"],
+                                              "stale": bool(snapshot.get("stale")), "readAt": snapshot.get("read_at"),
+                                              "groups": len(snapshot["groups"])},
                                "preview": {"week_usd": week_usd, "rate": latest_rate}}
                     if key not in sent_sidebar or sent_sidebar[key] != sidebar:
                         payload["sidebar"] = sidebar

@@ -30,6 +30,11 @@
           <label class="session-scope" id="composer-display-setting" hidden>底栏仅显示图标<input id="composer-icons" type="checkbox" role="switch"></label>
           <label class="session-scope">记住看板页签与图表<input id="remember-display" type="checkbox" role="switch"></label>
           <label class="session-scope" id="title-unread-setting" hidden>任务栏显示未查看数<input id="title-unread" type="checkbox" role="switch"></label>
+          <details id="diagnostic" hidden>
+            <summary>一键诊断</summary>
+            <dl id="diagnostic-readings"></dl>
+            <button id="copy-diagnostic" class="ghost" type="button">复制诊断</button>
+          </details>
           <p class="dim" id="display-notice" role="status"></p>
         </div>
         <button id="refresh" type="button" class="ghost icon" aria-label="刷新" title="刷新">↻</button>
@@ -205,12 +210,25 @@
     </div>
     <section id="gemini-compare" hidden aria-labelledby="gemini-title">
       <div class="card-head">
-        <h3 id="gemini-title">Gemini 模型对比</h3>
+        <h3 id="gemini-title">选模型助手</h3>
         <label class="field">任务难度<select id="gemini-task"><option value="all">全部档位</option><option value="low">简单 · 摘要、提取</option><option value="medium">常规 · 分析、编码</option><option value="high">复杂 · 推理、多步规划</option></select></label>
+      </div>
+      <div class="model-scenario">
+        <label class="field">预计输入
+          <span class="model-number"><input id="gemini-input" type="number" min="0" max="1000000000" step="1" value="10000" aria-label="预计输入 Token"><span aria-hidden="true">Token</span></span>
+        </label>
+        <label class="field">预计输出
+          <span class="model-number"><input id="gemini-output" type="number" min="0" max="1000000000" step="1" value="1000" aria-label="预计输出 Token"><span aria-hidden="true">Token</span></span>
+        </label>
       </div>
       <p class="dim" id="gemini-basis"></p>
       <div class="scroll" id="gemini-table" role="region" aria-label="Gemini 模型对比表"></div>
       <p class="dim" id="gemini-source"></p>
+      <details id="gemini-phases" hidden>
+        <summary>当前会话的编排模型与费用</summary>
+        <div id="gemini-phase-table" class="scroll" role="region" aria-label="当前会话编排用量"></div>
+        <p id="gemini-phase-status" class="dim" role="status"></p>
+      </details>
       <h3>历史模型用量</h3>
     </section>
     <div id="request-filters" class="filterbar request-filters" hidden>

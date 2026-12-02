@@ -777,7 +777,7 @@ def quota_period(snapshot, group_name, window, app_data=APP_DATA):
             "boundary": "observed-reset" if observed else "reset-minus-duration"}
 
 
-def gemini_comparison(catalog, rows, prices, day):
+def gemini_comparison(catalog, rows, prices, day, *, errors=(), is_failed=None):
     routes = current_at(prices.routes, day) or {}
     roles = routes.get("roles", {})
     names = {entry["group"]["id"]: entry["group"]["label"]
@@ -816,24 +816,33 @@ def gemini_comparison(catalog, rows, prices, day):
         families[key] = group.get("id") or key
 
     samples = defaultdict(list)
-    for row in rows:
-        if row.get("recorded_phase") in ("compaction", "checkpoint"):
-            continue
+    failures = defaultdict(int)
+
+    def option_for(row):
         identity = row["model"]
         if identity in options:
-            samples[identity].append(row)
-            continue
+            return identity
         keys = labels.get(model_label(row.get("label") or ""), ())
         if len(keys) == 1:
             key = keys[0]
             family = families[key]
             if identity == family or identity.startswith(family + "-"):
-                samples[key].append(row)
+                return key
+        return None
+
+    for row in rows:
+        if row.get("recorded_phase") in ("compaction", "checkpoint") or is_failed and is_failed(row) is not None:
+            continue
+        if key := option_for(row):
+            samples[key].append(row)
+    for error in errors:
+        if key := option_for(error):
+            failures[key] += 1
     for key, item in options.items():
         group = samples[key]
         timed = [r for r in group if r.get("seconds") and r["output"] > 0]
         ttft = [r["ttft"] for r in group if r.get("ttft") is not None and r["ttft"] > 0]
-        item.update(calls=len(group), timed=len(timed), ttft_n=len(ttft),
+        item.update(calls=len(group) + failures[key], failures=failures[key], timed=len(timed), ttft_n=len(ttft),
                     speed=sum(r["output"] for r in timed) / sum(r["seconds"] for r in timed) if timed else None,
                     ttft=median(ttft) if ttft else None)
     return list(options.values())
@@ -1130,8 +1139,19 @@ class Usage:
                 except OSError:
                     pass
 
+    def forget_conversation(self, path):
+        if self.cached.pop(path, None) is not None:
+            self.history_dirty = True
+        self.compactions.pop(path.stem, None)
+        self.errors.pop(path, None)
+        self.contexts.pop(path, None)
+
     def read_conversation(self, path, *, context=False):
-        stat = path.stat()
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            self.forget_conversation(path)
+            raise
         wal = path.with_suffix(".db-wal")
         try:
             wal_stat = wal.stat()
@@ -1190,11 +1210,7 @@ class Usage:
                 self.recorded_sessions[path.stem] = latest
         if self.history_file:
             for obsolete in self.cached.keys() - set(paths):
-                self.cached.pop(obsolete)
-                self.compactions.pop(obsolete.stem)
-                self.errors.pop(obsolete)
-                self.contexts.pop(obsolete, None)
-                self.history_dirty = True
+                self.forget_conversation(obsolete)
             if self.history_dirty and time.monotonic() >= self.history_write_due:
                 self.history_write_due = time.monotonic() + 60
                 self.save_history()
@@ -1539,7 +1555,8 @@ class Usage:
                       "fx_rate": group[0]["fx_rate"] if group else None}
                      for stamp, group in daily_filled],
             "models": model_rows,
-            "gemini_comparison": gemini_comparison(catalog, filtered, prices, moment_now.date().isoformat())
+            "gemini_comparison": gemini_comparison(catalog, filtered, prices, moment_now.date().isoformat(),
+                                                  errors=(row for row in detail_errors if in_report(row)), is_failed=find_error)
             if comparison_view else None,
             "price_sources": prices.status,
             "fx": {"enabled": convert, "available": bool(fx_days), "fallback": self.fx_fallback,
@@ -1746,6 +1763,21 @@ def quota_snapshot(app_data=APP_DATA, https_port=None, *, sample=False, read_sco
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     return {"available": False, "groups": []}
+
+
+def quota_refresh_delay(snapshot, *, now=None):
+    if not snapshot["available"]:
+        return 10
+    moment = now or datetime.now(TZ)
+    delay = 60
+    for group in snapshot["groups"]:
+        for bucket in group["buckets"]:
+            reset = parse_reset(bucket.get("reset"))
+            if reset is not None:
+                remaining = (reset - moment).total_seconds()
+                # An expired reset still returned by the host needs a short retry.
+                delay = min(delay, remaining if remaining > 0 else 10)
+    return delay
 
 
 def retain_quota(snapshot, previous, *, now=None):

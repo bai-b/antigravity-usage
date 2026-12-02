@@ -15,7 +15,7 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
-from usage import APP_DATA, ROOT, UUID, Usage, LaunchModelCatalog, quota_snapshot, report_options, retain_quota
+from usage import APP_DATA, ROOT, UUID, Usage, LaunchModelCatalog, quota_refresh_delay, quota_snapshot, report_options, retain_quota
 from composer_status import desktop_launch, desktop_pages, sidebar_settings
 from pricing import refresh_sources
 
@@ -38,7 +38,7 @@ class Dashboard(HTTPServer):
         self.timeout = 2
         self.last_used = time.monotonic()
         self.quota = None
-        self.quota_checked = 0
+        self.quota_due = 0
         self.quota_scope = None
         self.catalogs = LaunchModelCatalog(app_data)
         self.catalog_port = None
@@ -50,8 +50,7 @@ class Dashboard(HTTPServer):
         super().server_close()
 
     def quotas(self, force=False):
-        interval = 60 if self.quota and self.quota["available"] else 10
-        if force or self.quota is None or time.monotonic() - self.quota_checked >= interval:
+        if force or self.quota is None or time.monotonic() >= self.quota_due:
             port = self.window_port()
             try:
                 launch = desktop_launch()[1] if self.app_data == APP_DATA else None
@@ -63,7 +62,7 @@ class Dashboard(HTTPServer):
                 self.quota_scope = scope
             current = quota_snapshot(self.app_data, https_port=port, read_scope=True)
             self.quota = retain_quota(current, self.quota if port is not None else None)
-            self.quota_checked = time.monotonic()
+            self.quota_due = time.monotonic() + quota_refresh_delay(current)
         elif self.quota.get("stale"):
             self.quota = retain_quota({"available": False, "groups": []}, self.quota)
         return self.quota

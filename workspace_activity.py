@@ -274,7 +274,7 @@ def outputs_and_turns(app_data, conversation):
             "outputs": outputs[:100], "current_turn": latest}
 
 
-def model_breakdown(app_data, conversation, catalog):
+def model_breakdown(app_data, conversation, catalog, *, verified_phases=False):
     usage = Usage(app_data)
     path = app_data / "conversations" / (conversation + ".db")
     try:
@@ -288,6 +288,8 @@ def model_breakdown(app_data, conversation, catalog):
     grouped = defaultdict(list)
     for row in rows:
         phase = book.route_phase(row)
+        if verified_phases and (row.get("recorded_phase") not in ("planning", "implementing") or not row.get("_response_model")):
+            continue
         key = book.model(row) if row.get("_response_model") else row["model"]
         grouped[(phase, key or row["model"])].append(row)
     result = []
@@ -320,7 +322,7 @@ def workspace_action(request, app_data=APP_DATA, catalog=None):
         if action == "conversation-outputs":
             return outputs_and_turns(app_data, cid)
         if action == "model-breakdown":
-            return model_breakdown(app_data, cid, catalog)
+            return model_breakdown(app_data, cid, catalog, verified_phases=request.get("verifiedPhases") is True)
         return {"error": "无法识别操作"}
     except (OSError, TypeError, ValueError, sqlite3.Error, OverflowError):
         return {"error": "暂时无法读取或保存本机记录"}

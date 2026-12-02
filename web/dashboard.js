@@ -1,6 +1,6 @@
 (() => {
-const VERSION = 68;
-function createDashboard(root, load, initialConversation) {
+const VERSION = 70;
+function createDashboard(root, load, initialConversation, destination = {}) {
 const $ = id => root.querySelector("#" + id);
 const NS = "http://www.w3.org/2000/svg";
 const whole = new Intl.NumberFormat("zh-CN");
@@ -583,19 +583,26 @@ function drawComparison(report) {
   const task = $("gemini-task").value;
   const rank = item => item.composite ? "high" : ({low:"low", minimal:"low", medium:"medium",
     high:"high", xhigh:"high"})[item.effort];
-  const example = rates => rates?.input != null && rates?.output != null ? rates.input * .01 + rates.output * .001 : null;
+  const input = $("gemini-input").valueAsNumber;
+  const output = $("gemini-output").valueAsNumber;
+  const valid = [input, output].every(v => Number.isInteger(v) && v >= 0 && v <= 1_000_000_000);
+  const rateFor = rates => valid && rates?.threshold && (input > rates.threshold || rates.inclusive && input === rates.threshold)
+    ? rates.higher : rates;
+  const example = rates => valid && (!input || rates?.input != null) && (!output || rates?.output != null)
+    ? (input * (rates?.input ?? 0) + output * (rates?.output ?? 0)) / 1_000_000 : null;
   const charge = value => value == null ? "待核实" : "$" + smallMoney.format(value);
-  const compare = item => item.composite ? null : example(item.phases[0]?.rates);
+  const compare = item => item.composite || !item.phases[0]?.rates ? null : example(rateFor(item.phases[0].rates));
   const options = (report.gemini_comparison || []).filter(item => task === "all" || rank(item) === task);
   options.sort((a, b) => (compare(a) ?? Infinity) - (compare(b) ?? Infinity));
   const entries = options.map(item => {
-    const phaseCell = field => {
-      const cell = element("div");
+    const unitPrices = () => {
+      const cell = element("div", null, "model-price");
       if (!item.phases.length) return "待核实";
       for (const [i, phase] of item.phases.entries()) {
         const role = phase.role === "implementing" || (!phase.role && i) ? "执行" : "规划";
         const prefix = item.composite ? role + " " + (phase.label || phase.model || "") + " · " : "";
-        const line = element("div", prefix + charge(phase.rates?.[field]));
+        const rates = rateFor(phase.rates);
+        const line = element("div", prefix + charge(rates?.input) + " / " + charge(rates?.output));
         line.title = phase.model || "未确认 API 型号";
         cell.append(line);
       }
@@ -605,12 +612,17 @@ function drawComparison(report) {
     perf.title = item.timed + " 次有速率记录的调用";
     const latency = element("span", item.ttft == null ? "—" : precise.format(item.ttft) + " 秒");
     latency.title = item.ttft_n + " 次有首 Token 延时记录的调用";
-    return [item.label, phaseCell("input"), phaseCell("output"), item.composite ? "按阶段用量" : charge(compare(item)),
-      perf, latency, num(item.calls), num(item.limit)];
+    const name = element("span", item.label);
+    if (destination.model && item.label.toLowerCase() === destination.model.toLowerCase()) name.append(element("small", "当前", "model-current"));
+    const failure = element("span", !item.calls ? "—" : pct(item.failures / item.calls) + " · " + num(item.calls));
+    failure.title = item.failures + " 次异常 / " + item.calls + " 次可归属调用";
+    return [name, unitPrices(), item.composite ? "按阶段用量" : charge(compare(item)),
+      perf, latency, failure, num(item.limit)];
   });
-  $("gemini-basis").textContent = "单模型示例按 1 万输入、1 千输出 Token、无缓存计算。Orchestrator 展示角色对应的参考价，实际按会话中记录的模型计价。";
-  $("gemini-table").replaceChildren(table(["模型 / 思考档位", "输入 $/百万", "输出 $/百万", "示例费用",
-    "本机输出速率", "首 Token 中位数", "本机调用", "上下文上限"], entries,
+  $("gemini-basis").textContent = valid ? "按填写的 Token 数估算无缓存 API 费用。编排模型的费用由各阶段实际用量决定。"
+    : "请输入 0 至 10 亿之间的整数 Token 数。";
+  $("gemini-table").replaceChildren(table(["模型 / 思考档位", "输入 / 输出（$/百万）", "预计费用",
+    "本机输出速率", "首 Token 中位数", "异常率 · 本机样本", "上下文上限"], entries,
     report.gemini_comparison == null ? "正在读取模型对比…" : options.length ? "" :
       (task === "all" ? "当前未读到可选 Gemini 模型" : "当前没有匹配此档位的模型，可切换到全部档位")));
   const sources = report.price_sources || {};
@@ -1160,10 +1172,10 @@ root.querySelectorAll("[data-chart-mode]").forEach(button => button.addEventList
   drawUsageChart();
 }));
 const viewTabs = [...root.querySelectorAll("[data-view]")];
-function setView(next) {
+function setView(next, remember = true) {
   const changed = view !== next;
   view = next;
-  if (changed && desktop?.display.remember && desktop.display.view !== view) desktop.setDisplay({view});
+  if (remember && changed && desktop?.display.remember && desktop.display.view !== view) desktop.setDisplay({view});
   const active = viewTabs.find(control => control.dataset.view === view);
   for (const control of viewTabs) {
     control.setAttribute("aria-selected", String(control === active));
@@ -1203,6 +1215,32 @@ $("views").addEventListener("keydown", event => {
 });
 $("project-sort").addEventListener("change", () => { if (lastReport) renderTable(lastReport); });
 $("gemini-task").addEventListener("change", () => { if (lastReport) drawComparison(lastReport); });
+for (const id of ["gemini-input", "gemini-output"]) $(id).addEventListener("input", () => {
+  if (lastReport?.gemini_comparison) drawComparison(lastReport);
+});
+if (initialConversation && desktop?.sendLocalAction) {
+  const phases = $("gemini-phases");
+  phases.hidden = false;
+  let loadingPhases = false;
+  phases.addEventListener("toggle", async () => {
+    if (!phases.open || loadingPhases) return;
+    loadingPhases = true;
+    $("gemini-phase-status").textContent = "正在读取当前会话…";
+    try {
+      const result = await desktop.sendLocalAction("model-breakdown", {conversation:initialConversation, verifiedPhases:true});
+      if (disposed) return;
+      if (result.error) throw new Error(result.error);
+      $("gemini-phase-table").replaceChildren(table(["阶段", "实际模型", "调用", "Token", "API 参考费用"],
+        result.models.map(item => [item.phase === "planning" ? "规划" : "执行", item.model, num(item.calls), num(item.tokens), usd(item.usd)]),
+        "当前会话还没有可确认阶段和模型的记录"));
+      $("gemini-phase-status").textContent = result.models.length ? "根据当前会话实际调用记录统计。" : "";
+    } catch (error) {
+      $("gemini-phase-status").textContent = error.message;
+    } finally {
+      loadingPhases = false;
+    }
+  });
+}
 function quotaWindowAvailable(bucket, now = Date.now()) {
   const remaining = Date.parse(bucket.reset) - now;
   return remaining > 0 && remaining <= (bucket.window === "5h" ? 5 : 7 * 24) * 3600000;
@@ -1557,9 +1595,54 @@ if (desktop?.setDisplay) {
   const displayFields = [["composer-icons", "icons"], ["title-unread", "titleUnread"], ["remember-display", "remember"]];
   $("composer-display-setting").hidden = $("title-unread-setting").hidden = false;
   desktop.displayNotice = message => { $("display-notice").textContent = message; };
+  const diagnostic = $("diagnostic");
+  diagnostic.hidden = false;
+  let diagnosticLines = [];
+  let diagnosticKey = "";
+  function refreshDiagnostic() {
+    if (!diagnostic.open || !$("display-settings").matches(":popover-open")) return;
+    const data = desktop.diagnostic || {};
+    const quota = label => {
+      const item = data.windows?.find(item => item.window === label);
+      if (!item) {
+        if (!data.available) return "宿主读数暂不可用";
+        if (!data.quotaGroup) return data.groups ? "所选模型未匹配额度组" : "宿主未返回额度组";
+        return "宿主未返回该周期";
+      }
+      if (Date.parse(item.reset) <= Date.now()) return "等待重置同步";
+      return [data.stale ? "上次读数" : "", item.remaining == null ? "宿主未给出剩余比例" : pct(item.remaining),
+        item.reset ? stamp(item.reset) + " 重置" : "无重置时间"].filter(Boolean).join(" · ");
+    };
+    const context = data.context;
+    const lines = [
+      ["宿主连接", data.catalog ? "已连接" : "等待读数"],
+      ["输入栏挂载", data.mount ? "已挂载" : "当前会话未挂载"],
+      ["所选模型", data.model || "未读取"],
+      ["模型目录", data.catalog?.count ? num(data.catalog.count) + " 个可选 · " + data.catalog.version : "未读取"],
+      ["额度最后同步", data.readAt ? stamp(data.readAt) + (data.stale ? " · 上次读数" : "") : "未读取"],
+      ["额度组", data.quotaGroup || "未匹配"],
+      ["5 小时额度", quota("5h")], ["周额度", quota("weekly")],
+      ["上下文来源", context ? [context.model || "实际调用", context.limit ? num(context.limit) + " Token" : "",
+        context.compaction ? "压缩前读数" : context.stale ? "上一条有效读数" : ""].filter(Boolean).join(" · ") : "等待有效调用"],
+    ];
+    const key = JSON.stringify(lines);
+    if (key === diagnosticKey) return;
+    diagnosticKey = key;
+    diagnosticLines = lines;
+    $("diagnostic-readings").replaceChildren(...lines.flatMap(([name,value]) => [element("dt", name), element("dd", value)]));
+  }
+  desktop.refreshDiagnostic = refreshDiagnostic;
+  diagnostic.addEventListener("toggle", refreshDiagnostic);
+  $("copy-diagnostic").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText("Antigravity 用量看板诊断\n" + diagnosticLines.map(([name,value]) => name + " · " + value).join("\n"));
+      desktop.displayNotice("已复制诊断");
+    } catch { desktop.displayNotice("暂时无法复制诊断"); }
+  });
   $("display-settings").addEventListener("toggle", event => {
     if (event.newState === "open") {
       for (const [id, key] of displayFields) $(id).checked = desktop.display[key];
+      refreshDiagnostic();
     }
   });
   for (const [id, key] of displayFields) $(id).addEventListener("change", () => {
@@ -1573,9 +1656,10 @@ if (desktop?.setDisplay) {
     for (const control of root.querySelectorAll("[data-metric], [data-chart-mode]")) {
       control.setAttribute("aria-pressed", String(control.dataset.metric === metric || control.dataset.chartMode === chartMode));
     }
-    setView(desktop.display.view);
+    setView(desktop.display.view, false);
   }
 } else $("display-trigger").hidden = true;
+if (destination.view === "models") setView("models", false);
 drawUsageChart();
 update();
 const timer = setInterval(() => {
@@ -1588,7 +1672,7 @@ return {dispose() {
   disposed = true;
   clearInterval(timer);
   tableResize.disconnect();
-  if (desktop) desktop.displayNotice = undefined;
+  if (desktop) desktop.displayNotice = desktop.refreshDiagnostic = undefined;
 }};
 }
 

@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 89) return;
+  if (window[key]?.version === 100) return;
   window[key]?.remove();
-  const state = window[key] = { version: 89, request: null };
+  const state = window[key] = { version: 100, request: null };
   const projectEvents = new AbortController();
   const sidebarSelector = '[role="navigation"][aria-label="Sidebar"], nav[aria-label="Sidebar"]';
   let dropSidebar;
@@ -237,6 +237,9 @@
     return view?.getAttribute("data-cascade-id") || "";
   }
 
+  const currentConversation = () => /^\/c\/([^/]+)/.exec(location.pathname)?.[1] || "";
+  const inSideQuestion = input => Boolean(input.closest('[data-testid="side-question-tab-content"], [data-side-panel-body]'));
+
   function modelTrigger(input) {
     return input.querySelector('[data-testid="model-selector-trigger"]');
   }
@@ -266,30 +269,31 @@
     .agy-usage-header-pill[data-low-quota] {background:var(--agy-usage-warn-soft);color:var(--agy-usage-warn)}
     [data-agy-folder-drop] {outline:2px dashed var(--agy-usage-accent);outline-offset:-4px;border-radius:var(--agy-usage-radius-card)}
     [data-agy-folder-drop] [data-testid="sidebar-add-project-button"] {background:var(--agy-usage-accent-soft);color:var(--agy-usage-accent)}
-    [data-agy-usage-slot] {min-inline-size:0;align-self:stretch;padding-inline:4px}
-    .agy-composer-footer:has(> [data-agy-usage-slot]) {display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr) max-content;grid-template-areas:"native usage actions"}
+    [data-agy-usage-slot] {min-inline-size:0;align-self:stretch}
+    .agy-composer-footer:has(> [data-agy-usage-slot]) {display:grid;column-gap:0;grid-template-columns:minmax(0,auto) minmax(0,1fr) max-content;grid-template-areas:"native usage actions"}
     .agy-composer-footer:has(> [data-agy-usage-slot]) > :first-child {grid-area:native}
     .agy-composer-footer:has(> [data-agy-usage-slot]) > :last-child {grid-area:actions}
     .agy-composer-footer > [data-agy-usage-slot] {grid-area:usage;align-self:center}
     .agy-composer-footer:has(> [data-agy-usage-slot][data-layout="summary"]) {grid-template-columns:minmax(0,1fr) max-content max-content}
-    [data-agy-usage-status] {display:flex;align-items:center;justify-content:center;gap:1px 7px;min-block-size:22px;white-space:nowrap;overflow:clip;color:var(--agy-usage-dim);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}
+    [data-agy-usage-status] {--agy-reading-gap:6px;display:flex;align-items:center;justify-content:space-evenly;min-block-size:22px;white-space:nowrap;overflow:clip;color:var(--agy-usage-dim);font-size:11px;font-weight:normal;line-height:16px;font-variant-numeric:tabular-nums}
+    [data-agy-usage-slot][data-side-question] [data-agy-usage-status] {--agy-reading-gap:4px}
+    [data-agy-usage-slot][data-layout="summary"] [data-agy-usage-status] {padding-inline:var(--agy-reading-gap)}
     [data-agy-usage-status] button {font:inherit;color:inherit;text-align:start;border:0;background:none;padding:2px 4px;border-radius:var(--agy-usage-radius-sm);cursor:pointer}
     [data-agy-usage-status] .agy-usage-pill {display:inline-flex;align-items:center;gap:4px;flex:none;min-inline-size:0}
     [data-agy-usage-status] .agy-usage-icon {display:grid;place-items:center;flex:none}
-    [data-agy-usage-status] .agy-usage-reading {min-inline-size:0}
-    [data-agy-usage-status] .agy-usage-compact {display:none}
-    [data-agy-usage-status] [data-reading="short"] .agy-usage-full {display:none}
-    [data-agy-usage-status] [data-reading="short"] .agy-usage-compact {display:inline}
+    [data-agy-usage-status] .agy-usage-reading {flex:none}
     [data-agy-usage-status][data-icons] .agy-usage-reading {display:none}
     [data-agy-usage-status] .agy-usage-summary {padding-inline:6px}
     [data-agy-usage-status] .agy-usage-pill[hidden] {display:none}
-    [data-agy-usage-status][data-measuring] .agy-usage-pill {display:inline-flex}
-    [data-agy-usage-status][data-measuring] .agy-usage-reading {display:inline}
     .agy-composer-footer:has(> [data-agy-usage-slot]) [data-testid="model-selector-trigger"] > span:not([aria-hidden="true"],[data-icon],.google-symbols) {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     [data-agy-usage-launcher], .agy-usage-header-pill {display:inline-flex;align-items:center;gap:5px;flex:none;height:28px;padding:0 8px;border:0;border-radius:var(--agy-usage-radius-control);background:none;color:var(--agy-usage-dim);cursor:pointer;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;-webkit-app-region:no-drag}
     [data-agy-usage-launcher] {color:var(--agy-usage-ink);font-size:12px;font-weight:550}
     :is([data-agy-usage-status] button,[data-agy-usage-launcher],.agy-usage-header-pill):hover {background:var(--agy-usage-hover);color:var(--agy-usage-ink)}
     :is([data-agy-usage-status] button,[data-agy-usage-launcher],.agy-usage-header-pill):focus-visible {outline:2px solid var(--agy-usage-accent);outline-offset:-2px}
+    [data-agy-model-compare] {display:grid;place-items:center;align-self:center;flex:none;inline-size:26px;block-size:26px;
+      border:0;border-radius:var(--agy-usage-radius-sm);background:transparent;color:var(--agy-usage-dim);cursor:pointer}
+    [data-agy-model-compare]:hover {background:var(--agy-usage-hover);color:var(--agy-usage-ink)}
+    [data-agy-model-compare]:focus-visible {outline:2px solid var(--agy-usage-accent);outline-offset:-2px}
     .agy-usage-header-pill.agy-usage-task {font-weight:600}
     .agy-usage-task[data-measured] {--agy-meter:var(--agy-usage-accent);--agy-task-surface:var(--agy-usage-accent-soft);color:var(--agy-meter);background:var(--agy-task-surface)}
     .agy-usage-task[data-complete] {--agy-meter:var(--agy-usage-good);--agy-task-surface:var(--agy-usage-good-soft)}
@@ -309,6 +313,11 @@
     [data-agy-usage-popup] header {display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:10px;margin-bottom:6px;border-bottom:1px solid var(--agy-usage-line);font-weight:600}
     [data-agy-usage-popup] dl {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:9px 16px;margin:10px 0 0}
     [data-agy-usage-popup] dt {color:var(--agy-usage-dim);overflow-wrap:anywhere}
+    [data-agy-usage-popup] .agy-usage-popup-action {margin-block-start:8px;min-height:28px;padding:3px 8px;
+      border:1px solid var(--agy-usage-line);border-radius:var(--agy-usage-radius-control);background:var(--agy-usage-panel);
+      color:var(--agy-usage-ink);font:inherit;cursor:pointer}
+    [data-agy-usage-popup] .agy-usage-popup-action:hover {background:var(--agy-usage-hover)}
+    [data-agy-usage-popup] .agy-usage-popup-action:focus-visible {outline:2px solid var(--agy-usage-accent)}
     [data-agy-usage-popup] dd {margin:0;text-align:right;max-width:170px;overflow-wrap:anywhere}
     [data-agy-usage-status], [data-agy-usage-launcher], .agy-usage-header-pill {font-family:var(--agy-usage-font)}
     [data-agy-usage-popup] progress {display:block;width:100%;height:5px;margin:10px 0;accent-color:var(--agy-meter,var(--agy-usage-accent))}
@@ -319,6 +328,32 @@
     [data-agy-usage-popup] summary {cursor:pointer;color:var(--agy-usage-ink)}
     [data-agy-usage-popup] ol {padding-inline-start:20px;max-height:170px;overflow:auto;margin:6px 0}
     [data-agy-usage-popup] li[data-done] {color:var(--agy-usage-dim)}
+    [data-agy-usage-popup][data-agy-token-detail] {box-sizing:border-box;width:332px;max-block-size:calc(100dvh - 24px);
+      overflow:auto;overscroll-behavior:contain;padding:16px}
+    [data-agy-token-detail] .agy-token-heading {display:flex;align-items:center;gap:8px;margin:0 0 12px;
+      font-size:13px;font-weight:600;line-height:20px}
+    [data-agy-token-detail] .agy-token-heading svg {color:var(--agy-usage-dim);flex:none}
+    [data-agy-token-detail] .agy-token-metrics {display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 16px;
+      margin:0;padding-block-end:12px;border-block-end:1px solid var(--agy-usage-line)}
+    [data-agy-token-detail] .agy-token-metrics > div {min-inline-size:0}
+    [data-agy-token-detail] .agy-token-metrics dd {margin-block-start:4px;text-align:start;max-width:none;
+      font-size:clamp(18px,5vw,24px);font-weight:600;line-height:1.2}
+    [data-agy-token-detail] .agy-token-metrics dd span {font-size:12px;font-weight:400;color:var(--agy-usage-dim)}
+    [data-agy-token-detail] .agy-token-breakdown {margin:12px 0 0}
+    [data-agy-token-detail] .agy-token-breakdown figcaption {font-weight:600}
+    [data-agy-token-detail] .agy-token-stack {display:flex;block-size:8px;overflow:clip;border-radius:4px;margin-block:8px}
+    [data-agy-token-detail] .agy-token-stack > span {min-inline-size:0;background:var(--agy-token-series)}
+    [data-agy-token-detail] [data-series="uncached"] {--agy-token-series:var(--agy-usage-track)}
+    [data-agy-token-detail] [data-series="cached"] {--agy-token-series:var(--agy-usage-accent)}
+    [data-agy-token-detail] [data-series="written"] {--agy-token-series:var(--agy-usage-control)}
+    [data-agy-token-detail] [data-series="output"] {--agy-token-series:var(--agy-usage-dim)}
+    [data-agy-token-detail] .agy-token-breakdown dl {gap:6px 12px;margin-block-start:8px}
+    [data-agy-token-detail] .agy-token-breakdown dt {display:flex;align-items:center;gap:8px}
+    [data-agy-token-detail] .agy-token-breakdown dt::before {content:"";flex:none;inline-size:8px;block-size:8px;
+      border-radius:2px;background:var(--agy-token-series)}
+    @media (forced-colors: active) {
+      [data-agy-token-detail] .agy-token-stack, [data-agy-token-detail] .agy-token-breakdown dt::before {display:none}
+    }
     .agy-usage-throughput {margin:12px 0 0;padding-top:8px;border-top:1px solid var(--agy-usage-line)}
     .agy-usage-throughput figcaption {display:flex;justify-content:space-between;gap:8px;color:var(--agy-usage-dim)}
     .agy-usage-throughput > div {display:grid;grid-auto-flow:column;grid-auto-columns:1fr;align-items:end;gap:3px;height:32px;margin-top:6px}
@@ -336,6 +371,7 @@
     [data-agy-usage-sidebar] :is(button,a,select):focus-visible {outline:2px solid var(--agy-usage-accent);outline-offset:-2px}
     [data-agy-usage-sidebar] .agy-side-toggle {display:flex;align-items:center;gap:8px;flex:1;min-inline-size:0;
       min-block-size:28px;padding:4px 8px;text-align:start;font-size:12px}
+    [data-agy-usage-sidebar] .agy-side-toggle > :first-child {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     [data-agy-usage-sidebar] .agy-side-toggle::after {content:"";inline-size:5px;block-size:5px;border:solid currentColor;
       border-width:1px 1px 0 0;transform:rotate(45deg);margin-inline:1px;flex:none}
     [data-agy-usage-sidebar] .agy-side-toggle[aria-expanded="true"]::after {transform:rotate(135deg)}
@@ -344,9 +380,9 @@
     [data-agy-usage-sidebar] :is(.agy-side-options,.agy-side-pin) {display:grid;place-items:center;inline-size:26px;block-size:26px;
       flex:none;font-size:16px;line-height:1}
     [data-agy-usage-sidebar] .agy-side-options:has(+ :popover-open) {background:var(--agy-side-hover)}
-    [data-agy-usage-sidebar] .agy-side-body {display:grid;gap:2px;padding-block:2px}
+    [data-agy-usage-sidebar] .agy-side-body {display:grid;grid-template-columns:minmax(0,1fr);gap:2px;padding-block:2px}
     [data-agy-usage-sidebar] .agy-side-row {position:relative;display:flex;align-items:center;gap:6px;padding-inline:30px 6px;
-      min-block-size:32px;border-radius:8px;color:var(--agy-side-title)}
+      min-inline-size:0;min-block-size:32px;border-radius:8px;color:var(--agy-side-title)}
     [data-agy-usage-sidebar] :is(button,.agy-side-row):hover {background:var(--agy-side-hover)}
     [data-agy-usage-sidebar] .agy-side-row:has([aria-current]) {background:var(--agy-side-hover);color:var(--agy-usage-ink)}
     [data-agy-usage-sidebar] .agy-side-row a {min-width:0;flex:1;align-self:stretch;align-content:center;
@@ -357,10 +393,18 @@
     [data-agy-usage-sidebar] .agy-side-row small {white-space:nowrap;color:var(--agy-side-muted);font-size:11px}
     [data-agy-usage-sidebar] .agy-side-row [data-tone="waiting"] {padding:1px 6px;border-radius:4px;
       color:var(--agy-usage-warn);background:var(--agy-usage-warn-soft)}
-    [data-agy-usage-sidebar] .agy-side-running {display:grid;grid-template-columns:repeat(2,4px);gap:2px;margin-inline:4px;
-      color:var(--agy-side-muted);pointer-events:none}
+    [data-agy-usage-sidebar] :is(.agy-side-running,.agy-side-background) {flex:none;color:var(--agy-side-muted);pointer-events:none}
+    [data-agy-usage-sidebar] .agy-side-running {display:grid;grid-template-columns:repeat(2,4px);gap:2px;margin-inline:4px}
+    [data-agy-usage-sidebar] .agy-side-background {display:flex;margin-inline:1px}
     [data-agy-usage-sidebar] .agy-side-running > i {width:4px;height:4px;border-radius:50%;background:currentColor}
     [data-agy-usage-sidebar] .agy-side-running > i:nth-child(n+2) {opacity:.48}
+    @media (prefers-reduced-motion: no-preference) {
+      [data-agy-usage-sidebar] .agy-side-running > i {animation:agy-side-run 1.6s ease-in-out infinite}
+      [data-agy-usage-sidebar] .agy-side-running > i:nth-child(2) {animation-delay:-1.2s}
+      [data-agy-usage-sidebar] .agy-side-running > i:nth-child(4) {animation-delay:-.8s}
+      [data-agy-usage-sidebar] .agy-side-running > i:nth-child(3) {animation-delay:-.4s}
+    }
+    @keyframes agy-side-run {0%,100% {opacity:1} 55% {opacity:.32}}
     [data-agy-usage-sidebar] .agy-side-unread {width:6px;height:6px;border-radius:50%;margin-inline:6px;background:var(--agy-usage-accent);pointer-events:none}
     [data-agy-usage-sidebar] .agy-side-empty {padding:4px 8px 4px 30px;color:var(--agy-side-muted);font-size:12px}
     [data-agy-usage-sidebar] .agy-side-settings {width:min(216px,calc(100vw - 16px));padding:12px;
@@ -377,7 +421,8 @@
       border-radius:var(--agy-usage-radius-control);font:inherit}
     [data-agy-usage-sidebar] .agy-side-settings button {justify-self:start;min-block-size:26px;padding-inline:6px}
     [data-agy-usage-sidebar] .agy-side-pin {position:relative;opacity:0;pointer-events:none}
-    [data-agy-usage-sidebar] .agy-side-row:is(:hover,:focus-within) .agy-side-pin {opacity:1}
+    [data-agy-usage-sidebar] .agy-side-row:is(:hover,:focus-within) .agy-side-pin,
+    [data-agy-usage-sidebar] .agy-side-pin[aria-pressed=true] {opacity:1}
     [data-agy-usage-sidebar] .agy-side-row:is(:hover,:focus-within) .agy-side-pin,
     [data-agy-usage-sidebar] .agy-side-pin:focus-visible {pointer-events:auto}
     @media (hover:none) {[data-agy-usage-sidebar] .agy-side-pin {opacity:1;pointer-events:auto}}
@@ -424,10 +469,33 @@
   const duration = seconds => seconds == null ? "暂无数据" : seconds < 60
     ? decimal(seconds) + " 秒" : Math.floor(seconds / 60) + " 分 " + Math.round(seconds % 60) + " 秒";
 
+  function tokenIcon(size) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    for (const [key, value] of Object.entries({viewBox:"0 0 24 24",width:size,height:size,fill:"none",
+      stroke:"currentColor","stroke-width":"1.6","stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"})) {
+      svg.setAttribute(key, value);
+    }
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", "M20 5c0 2-4 3-8 3S4 7 4 5s4-3 8-3 8 1 8 3ZM4 5v14c0 2 4 3 8 3s8-1 8-3V5M4 12c0 2 4 3 8 3s8-1 8-3");
+    svg.append(path);
+    return svg;
+  }
+
   function makeBar() {
     const slot = document.createElement("div");
     slot.setAttribute("data-agy-usage-slot", "");
     slot.dataset.layout = "summary";
+    const modelCompare = document.createElement("button");
+    modelCompare.type = "button";
+    modelCompare.setAttribute("data-agy-model-compare", "");
+    modelCompare.setAttribute("aria-label", "对比模型");
+    modelCompare.title = "对比模型";
+    modelCompare.innerHTML = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 5h2m-2 3h2m-2 3h2m6-6h2m-2 3h2m-2 3h2"/></svg>';
+    function openComparison(opener) {
+      const input = slot.closest(selector);
+      if (input) state.open?.(conversation(input), opener, {view:"models", model:model(input)});
+    }
+    modelCompare.addEventListener("click", () => openComparison(modelCompare));
     const bar = document.createElement("div");
     bar.setAttribute(attr, "");
     bar.setAttribute("role", "group");
@@ -473,6 +541,56 @@
       position();
       if (active) frame = requestAnimationFrame(follow);
     };
+    function paintTokenDetail({title, tokens}) {
+      const heading = document.createElement("h2");
+      heading.className = "agy-token-heading";
+      heading.append(tokenIcon(16), title);
+      const metrics = document.createElement("dl");
+      metrics.className = "agy-token-metrics";
+      const figures = [["累计用量", value(tokens.total), tokens.total == null ? "" : " tok"],
+        ["缓存命中率", tokens.hit == null ? "—" : decimal(tokens.hit) + "%", ""]];
+      for (const [label, reading, unit] of figures) {
+        const metric = document.createElement("div");
+        const dt = document.createElement("dt");
+        const dd = document.createElement("dd");
+        dt.textContent = label;
+        dd.textContent = reading;
+        if (unit) {
+          const suffix = document.createElement("span");
+          suffix.textContent = unit;
+          dd.append(suffix);
+        }
+        metric.append(dt, dd);
+        metrics.append(metric);
+      }
+      const breakdown = document.createElement("figure");
+      breakdown.className = "agy-token-breakdown";
+      const caption = document.createElement("figcaption");
+      caption.textContent = "用量构成";
+      const stack = document.createElement("div");
+      stack.className = "agy-token-stack";
+      stack.setAttribute("aria-hidden", "true");
+      const list = document.createElement("dl");
+      const total = tokens.rows.reduce((sum, [, , amount]) => sum + (amount ?? 0), 0);
+      for (const [series, label, amount] of tokens.rows) {
+        const dt = document.createElement("dt");
+        const dd = document.createElement("dd");
+        dt.dataset.series = series;
+        dt.textContent = label;
+        dd.textContent = value(amount);
+        list.append(dt, dd);
+        if (amount > 0) {
+          const segment = document.createElement("span");
+          segment.dataset.series = series;
+          segment.style.flex = String(amount / total);
+          stack.append(segment);
+        }
+      }
+      breakdown.append(caption);
+      if (total > 0) breakdown.append(stack);
+      breakdown.append(list);
+      popup.replaceChildren(heading, metrics, breakdown);
+    }
     const paint = () => {
       if (!active) return;
       const content=active.detail;
@@ -480,6 +598,12 @@
       const reading = JSON.stringify(content);
       if (reading === painted) return;
       painted = reading;
+      popup.toggleAttribute("data-agy-token-detail", Boolean(content.tokens));
+      if (content.tokens) {
+        paintTokenDetail(content);
+        position();
+        return;
+      }
       const header=document.createElement("header");
       const title=document.createElement("span");title.textContent=content.title;
       const value=document.createElement("span");value.textContent=content.value;
@@ -534,6 +658,18 @@
         popup.append(disclosure);
       }
       if(content.note){const note=document.createElement("small");note.textContent=content.note;popup.append(note);}
+      if (content.modelCompare) {
+        const compare = document.createElement("button");
+        compare.className = "agy-usage-popup-action";
+        compare.type = "button";
+        compare.textContent = "对比模型";
+        compare.addEventListener("click", () => {
+          const opener = active;
+          hide();
+          openComparison(opener);
+        });
+        popup.append(compare);
+      }
       position();
     };
     function show(button, fixed = false) {
@@ -559,20 +695,20 @@
       if(index===2 || index===4) icon.classList.add("agy-usage-ring");
       icon.setAttribute("aria-hidden","true");
       style(icon,{fontSize:"13px",lineHeight:"14px"});
-      if (index < 2) {
+      if (index === 1) icon.append(tokenIcon(13));
+      if (index === 0) {
         const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
         for (const [key,value] of Object.entries({viewBox:"0 0 24 24",width:"13",height:"13",
           fill:"none",stroke:"currentColor","stroke-width":"1.6","stroke-linecap":"round","stroke-linejoin":"round"})) svg.setAttribute(key,value);
         const path=document.createElementNS(svg.namespaceURI,"path");
-        path.setAttribute("d",index===0 ? "M4 17a9 9 0 1 1 16 0M12 13l4-5M12 17h.01"
-          : "M20 5c0 2-4 3-8 3S4 7 4 5s4-3 8-3 8 1 8 3ZM4 5v14c0 2 4 3 8 3s8-1 8-3V5M4 12c0 2 4 3 8 3s8-1 8-3");
+        path.setAttribute("d","M4 17a9 9 0 1 1 16 0M12 13l4-5M12 17h.01");
         svg.append(path);icon.append(svg);
       }
       const text=document.createElement("span");
-      text.className="agy-usage-reading agy-usage-full";
-      text.textContent="—";
-      const short=document.createElement("span");
-      short.className="agy-usage-reading agy-usage-compact";
+      const reading = new Text("—");
+      text.append(reading);
+      const expanded = index < 3 ? document.createElement("span") : null;
+      const steps = index === 0 ? document.createElement("span") : null;
       if(index===5) {
         button.classList.add("agy-usage-summary");
         const summaryIcon=document.createElement("span");
@@ -580,15 +716,21 @@
         summaryIcon.setAttribute("aria-hidden","true");
         summaryIcon.append(...Array.from({length:3}, () => document.createElement("i")));
         button.append(summaryIcon);
-      } else if(index>=3) {
+      } else if(index===3 || index===4) {
         button.className="agy-usage-header-pill";
         if (index===4) {button.classList.add("agy-usage-task");button.append(icon);}
         button.append(text);
       }
       else {
+        text.className = "agy-usage-reading";
         text.setAttribute("aria-hidden", "true");
-        short.setAttribute("aria-hidden", "true");
-        button.append(icon,text,short);
+        button.dataset.reading = ["rounds", "cache", "context"][index];
+        button.append(icon,text);
+        for (const suffix of [expanded, steps]) {
+          if (!suffix) continue;
+          suffix.hidden = true;
+          text.append(suffix);
+        }
       }
       button.addEventListener("pointerenter",()=>show(button));
       button.addEventListener("pointerleave",()=>{if(active===button)closeSoon();});
@@ -601,7 +743,7 @@
         else show(button,true);
       });
       if(index<3 || index===5) bar.append(button);
-      return {button,text,short,icon,name};
+      return {button,text:reading,expanded,steps,icon,name};
     });
     const ring=pills[2].icon;
     popup.addEventListener("pointerenter",()=>clearTimeout(closeTimer));
@@ -616,13 +758,11 @@
     let layoutKey;
     let titledModel;
     let addedTitle;
-    const readings = pills.slice(0, 3);
+    const readings = [pills[1], pills[2], pills[0]].map(pill => pill.button);
+    const fullReadings = [pills[0], pills[1], pills[2]].map(({button, expanded}) => ({button, label:expanded}));
+    fullReadings.push({button:pills[0].button, label:pills[0].steps});
     const overview = pills[5].button;
-    // Prefer context, then Token, then conversation statistics when the same
-    // number of readings can fit in more than one combination.
-    const [context, tokens, conversationStats] = [...readings].reverse();
-    const choices = [[context, tokens, conversationStats], [context, tokens], [context, conversationStats],
-      [tokens, conversationStats], [context], [tokens], [conversationStats]];
+    bar.prepend(...readings);
     function clearModelTitle() {
       if (titledModel?.getAttribute("title") === addedTitle) titledModel?.removeAttribute("title");
       titledModel = addedTitle = undefined;
@@ -655,44 +795,45 @@
       }
       const leadingWidth = [...controls.children]
         .filter(control => !control.contains(trigger)).reduce((width, control) => width + control.offsetWidth, 0);
-      const next = JSON.stringify([state.display.icons, footer.clientWidth, slot.clientWidth, bar.clientWidth, actions.offsetWidth, leadingWidth, ...parts.map(part => part.textContent),
-        ...readings.map(pill => [pill.text.textContent, pill.short.textContent])]);
+      const side = slot.hasAttribute("data-side-question");
+      const next = JSON.stringify([state.display.icons, side, footer.clientWidth, slot.clientWidth, bar.clientWidth,
+        actions.offsetWidth, leadingWidth, ...parts.map(part => part.textContent),
+        ...readings.map(button => button.textContent)]);
       if (next === layoutKey) return;
       layoutKey = next;
       clearModelTitle();
-      // 每次重排先清掉上一轮均分出来的内边距，测量必须在原始宽度下进行。
-      for (const pill of readings) pill.button.style.paddingInline = "";
       slot.dataset.layout = "full";
-      bar.setAttribute("data-measuring", "");
       const available = bar.getBoundingClientRect().width - 1;
-      const gap = parseFloat(getComputedStyle(bar).columnGap) || 0;
-      const overviewWasHidden = overview.hidden;
+      const minGap = parseFloat(getComputedStyle(bar).getPropertyValue("--agy-reading-gap")) || 0;
       overview.hidden = false;
       const overviewWidth = overview.getBoundingClientRect().width;
       const modelFits = parts.every(part => part.clientWidth > 0 && part.scrollWidth <= part.clientWidth + 1);
-      bar.removeAttribute("data-measuring");
-      // 逐档实测：整颗胶囊在「完整读数」「缩写读数」两种状态下的真实宽度。
-      // 原来用 combined 反推两个宽度，一旦估算偏差就会选中放不下的组合、把文字裁掉。
-      const sizes = new Map(readings.map(pill => {
-        pill.button.hidden = false;
-        delete pill.button.dataset.reading;
-        const full = pill.button.getBoundingClientRect().width;
-        pill.button.dataset.reading = "short";
-        const short = pill.button.getBoundingClientRect().width;
-        delete pill.button.dataset.reading;
-        return [pill, {full, short: Math.min(full, short)}];
-      }));
-      const widthOf = choice => {
-        const partial = choice.length < readings.length;
-        return choice.reduce((width, pill) => {
-          const {full, short} = sizes.get(pill);
-          return width + Math.min(full, short);
-        }, partial ? overviewWidth : 0) + (choice.length - (partial ? 0 : 1)) * gap;
+      for (const {label} of fullReadings) label.hidden = true;
+      const sizes = readings.map(button => {
+        button.hidden = false;
+        return button.getBoundingClientRect().width;
+      });
+      const needsOverview = size => side || size < readings.length;
+      const required = size => {
+        const summary = needsOverview(size);
+        return sizes.slice(0, size).reduce((sum, width) => sum + width, 0)
+          + (summary ? overviewWidth : 0) + (size + Number(summary) + 1) * minGap;
       };
-      const choice = (modelFits && choices.find(item => widthOf(item) <= available)) || [];
-      for (const pill of readings) pill.button.hidden = !choice.includes(pill);
-      overview.hidden = choice.length === readings.length;
-      if (!choice.length) {
+      const count = (modelFits && [3, 2, 1].find(size => required(size) <= available)) || 0;
+      readings.forEach((button, index) => { button.hidden = index >= count; });
+      overview.hidden = !needsOverview(count);
+      if (count === readings.length && !state.display.icons) {
+        let spare = available - required(count);
+        for (const {button, label} of fullReadings) {
+          if (!label.textContent) continue;
+          const base = button.getBoundingClientRect().width;
+          label.hidden = false;
+          const cost = button.getBoundingClientRect().width - base;
+          if (cost <= spare) spare -= cost;
+          else label.hidden = true;
+        }
+      }
+      if (!count && (!modelFits || available < overviewWidth + 2 * minGap)) {
         slot.dataset.layout = "summary";
         const clipped = parts.find(part => part.scrollWidth > part.clientWidth + 1);
         if (clipped && !clipped.hasAttribute("title")) {
@@ -702,54 +843,12 @@
         }
         return;
       }
-      // 空白均分：以每颗胶囊的缩写宽度为起点，把剩余空间在还没到满宽的胶囊之间等量注水，
-      // 谁先到满宽谁退出，剩下的继续平分 —— 不再按数组顺序让前面的胶囊先吃满。
-      const partial = choice.length < readings.length;
-      const budget = available - (choice.length - (partial ? 0 : 1)) * gap - (partial ? overviewWidth : 0);
-      const alloc = new Map(choice.map(pill => [pill, sizes.get(pill).short]));
-      let spare = budget - choice.reduce((width, pill) => width + alloc.get(pill), 0);
-      for (let pass = 0; pass < 4 && spare > 0.5; pass++) {
-        const open = choice.filter(pill => alloc.get(pill) < sizes.get(pill).full - 0.5);
-        if (!open.length) break;
-        const step = spare / open.length;
-        let used = 0;
-        for (const pill of open) {
-          const add = Math.min(step, sizes.get(pill).full - alloc.get(pill));
-          alloc.set(pill, alloc.get(pill) + add);
-          used += add;
-        }
-        if (used < 0.5) break;
-        spare -= used;
-      }
-      const tier = new Map(choice.map(pill => [pill, alloc.get(pill) >= sizes.get(pill).full - 0.5 ? "full" : "short"]));
-      // 取整到档位会让出一点空间，用这点余量按 readings 的优先级（上下文 → Token → 会话）
-      // 把还能升到完整读数的胶囊补满，同级再挑升级代价最小的。
-      let left = budget - choice.reduce((width, pill) => width + sizes.get(pill)[tier.get(pill)], 0);
-      const rank = new Map(choices[0].map((pill, index) => [pill, index]));
-      const pending = choice.filter(pill => tier.get(pill) === "short")
-        .sort((a, b) => (rank.get(a) ?? 9) - (rank.get(b) ?? 9)
-          || (sizes.get(a).full - sizes.get(a).short) - (sizes.get(b).full - sizes.get(b).short));
-      for (const pill of pending) {
-        const need = sizes.get(pill).full - sizes.get(pill).short;
-        if (need > left + 0.5) continue;
-        left -= need;
-        tier.set(pill, "full");
-      }
-      // 档位取整后剩下的空白，均分成每颗胶囊的内边距，让整行均匀铺满而不是左侧挤成一团。
-      const filled = choice.reduce((width, pill) => width + sizes.get(pill)[tier.get(pill)], 0);
-      const spread = Math.max(0, Math.min(budget - filled, 20 * choice.length)) / (choice.length * 2);
-      for (const pill of choice) pill.button.style.paddingInline = (4 + spread).toFixed(2) + "px";
-      let shortened = false;
-      for (const pill of choice) {
-        if (tier.get(pill) === "full") delete pill.button.dataset.reading;
-        else { pill.button.dataset.reading = "short"; shortened = true; }
-      }
-      slot.dataset.layout = overview.hidden ? (shortened ? "compact" : "full") : "partial";
+      slot.dataset.layout = count === readings.length ? "full" : "partial";
     }
     const observer = new ResizeObserver(layout);
     const modelObserver = new MutationObserver(() => { layoutKey = undefined; layout(); });
     document.fonts?.ready.then(() => { layoutKey = undefined; if (slot.isConnected) layout(); });
-    slot.usage={pills,ring,paint,layout,destroy(){observer.disconnect();modelObserver.disconnect();clearModelTitle();hide();popup.remove();pills.slice(3,5).forEach(pill=>pill.button.remove());
+    slot.usage={pills,ring,paint,layout,modelCompare,destroy(){observer.disconnect();modelObserver.disconnect();clearModelTitle();hide();popup.remove();modelCompare.remove();pills.slice(3,5).forEach(pill=>pill.button.remove());
       document.removeEventListener("pointerdown",outside,true);document.removeEventListener("keydown",escape,true);}};
     return slot;
   }
@@ -1138,18 +1237,26 @@
     const trigger = modelTrigger(input);
     const footer = trigger?.closest(".agy-composer-footer");
     if (!footer || !input.contains(footer)) {
+      slot.usage.modelCompare.remove();
       slot.remove();
       return;
     }
     const groups = [...footer.children].filter(element => element !== slot);
     if (groups.length === 2 && groups[0].contains(trigger)) {
+      const controls = groups[0];
+      const side = inSideQuestion(input);
+      slot.toggleAttribute("data-side-question", side);
+      if (side) slot.usage.modelCompare.remove();
+      else if (slot.usage.modelCompare.parentElement !== controls) controls.append(slot.usage.modelCompare);
       if (slot.parentElement !== footer || slot.nextElementSibling !== groups[1]) groups[1].before(slot);
     } else {
+      slot.usage.modelCompare.remove();
       slot.remove();
     }
   }
 
   state.probe = () => ({
+    currentSession: document.visibilityState === "visible" && document.hasFocus() ? currentConversation() : null,
     inputs: inputs().map(input => ({
       id: conversation(input), model: model(input), windowMode: modelTrigger(input)?.dataset.contextWindow || "",
       visibleSteps: [...(input.closest('[data-testid="conversation-view"]') ||
@@ -1164,7 +1271,7 @@
   state.install = ({ html, css, theme }) => {
     if (state.open) return;
     styles.prepend(document.createTextNode(theme));
-    state.open = (id, opener) => {
+    state.open = (id, opener, destination) => {
       if (state.dismiss) return;
       overlay?.close();
       let serial = 0;
@@ -1233,7 +1340,7 @@
               reject(new Error("本机用量服务未响应，请刷新重试"));
             }, 25000);
           });
-        }, id);
+        }, id, destination);
       };
       state.finish = data => {
         if (!pending || data.epoch !== epoch || data.id !== serial) return;
@@ -1268,7 +1375,7 @@
   let sidebarActivity;
   let sidebarPanel;
   let sidebarList;
-  let sidebarProject = "";
+  let sidebarProject = sessionStorage.getItem("agy-usage-sidebar-project") || "";
   let sidebarKey = "";
   let renderedSidebarData;
   function updateSidebar(activity, incoming) {
@@ -1293,8 +1400,8 @@
       if (handler) button.addEventListener("click", handler);
       return button;
     }
-    async function save(kind, key) {
-      const outcome = await state.sendLocalAction?.("sidebar-settings", {kind, key});
+    async function save(kind, key, fields) {
+      const outcome = await state.sendLocalAction?.("sidebar-settings", {kind, key, ...fields});
       if (!sidebarPanel?.isConnected) return;
       const message = sidebarPanel.querySelector(".agy-side-message");
       message.hidden = Boolean(outcome?.settings);
@@ -1317,7 +1424,8 @@
         body.id = "agy-usage-sidebar-" + kind;
         const toggle = action("", () => {
           show(body.hidden);
-          sessionStorage.setItem(body.id, String(!body.hidden));
+          if (kind === "recent" && sidebarProject) save("project-view", sidebarProject, {view:{expanded:!body.hidden}});
+          else sessionStorage.setItem(body.id, String(!body.hidden));
         }, "agy-side-toggle");
         function show(expanded) {
           body.hidden = !expanded;
@@ -1340,8 +1448,8 @@
           const picker = make("select", "", "agy-side-project");
           picker.addEventListener("change", () => {
             sidebarProject = picker.value;
-            show(true);
-            sessionStorage.setItem(body.id, "true");
+            sessionStorage.setItem("agy-usage-sidebar-project", sidebarProject);
+            if (!sidebarProject) sessionStorage.setItem(body.id, "true");
             updateSidebar(sidebarActivity);
           });
           projectLabel.append(picker);
@@ -1349,17 +1457,25 @@
           const limit = make("select", "", "agy-side-limit");
           limit.append(...[3,6,12,0].map(n => new Option(n ? n + " 条" : "全部", String(n))));
           limit.addEventListener("change", () => {
-            show(true);
-            sessionStorage.setItem(body.id, "true");
-            save("limit", Number(limit.value));
+            if (sidebarProject) save("project-view", sidebarProject, {view:{limit:Number(limit.value), expanded:true}});
+            else {
+              show(true);
+              sessionStorage.setItem(body.id, "true");
+              save("limit", Number(limit.value));
+            }
           });
           limitLabel.append(limit);
           const pinProject = action("置顶项目", () => save("projects", sidebarProject), "agy-side-project-pin");
+          const openLast = action("打开上次会话", () => {
+            controls.hidePopover();
+            const cid = sidebarData?.settings.projectViews?.[sidebarProject]?.lastSession;
+            if (cid) state.openUsageConversation?.(cid);
+          }, "agy-side-open-last");
           const search = action("搜索历史会话…", () => {
             controls.hidePopover();
             state.openTaskSearch?.(filter);
           });
-          controls.append(projectLabel, limitLabel, pinProject, search);
+          controls.append(projectLabel, limitLabel, openLast, pinProject, search);
           heading.append(filter, controls);
         }
         section.append(heading, body);
@@ -1380,13 +1496,19 @@
     }
     const unread = unreadCompletions(activity.completed);
     const dynamic = [...(activity.pending || []), ...activity.running, ...unread];
-    const currentSession = /^\/c\/([^/]+)/.exec(location.pathname)?.[1] || "";
-    const key = JSON.stringify([dynamic, sidebarProject, currentSession]);
+    if (sidebarProject && !Object.hasOwn(data.projects, sidebarProject)) sidebarProject = "";
+    const currentSession = currentConversation();
+    const key = JSON.stringify([dynamic.map(({id, title, state, outcome}) => [id, title, state, outcome]),
+      sidebarProject, currentSession]);
     if (key === sidebarKey && data === renderedSidebarData) return;
     sidebarKey = key;
     renderedSidebarData = data;
     const {settings, projects, sessions} = data;
+    const projectView = settings.projectViews?.[sidebarProject] || {};
+    const projectPins = new Set(projectView.pins);
+    const limit = projectView.limit ?? settings.limit;
     const byId = new Map(sessions.map(item => [item.id, item]));
+    const statusById = new Map(dynamic.map(item => [item.id, item.state || item.outcome]));
     const labels = {reply:"待回复", approval:"待批准", review:"待审阅", confirmation:"待确认",
       running:"运行中", busy:"忙碌", background:"后台任务", canceling:"取消中", success:"未查看",
       error:"运行异常", canceled:"已取消", interrupted:"已中断", limit:"达到限制"};
@@ -1410,10 +1532,10 @@
       });
       return a;
     }
-    function row(item, pin = false) {
+    function row(item, pin = "", last = false) {
       const line = make("div", "", "agy-side-row");
       line.append(link(item.id, item.title));
-      const state = item.state || item.outcome;
+      const state = statusById.get(item.id);
       const badge = labels[state];
       if (state === "success") {
         const dot = make("span", "", "agy-side-unread");
@@ -1421,23 +1543,37 @@
         dot.setAttribute("aria-label", "未读");
         line.append(dot);
       } else if (["running", "busy", "background"].includes(state)) {
-        const dots = make("span", "", "agy-side-running");
-        dots.setAttribute("role", "img");
-        dots.setAttribute("aria-label", badge);
-        dots.title = badge;
-        dots.append(make("i"), make("i"), make("i"), make("i"));
-        line.append(dots);
+        const mark = make("span", "", state === "background" ? "agy-side-background" : "agy-side-running");
+        mark.setAttribute("role", "img");
+        mark.setAttribute("aria-label", badge);
+        mark.title = badge;
+        if (state === "background") {
+          const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          for (const [key, value] of Object.entries({viewBox:"0 0 16 16", width:"16", height:"16",
+            fill:"none", stroke:"currentColor", "stroke-width":"1.5", "stroke-linecap":"round",
+            "stroke-linejoin":"round", "aria-hidden":"true"})) svg.setAttribute(key, value);
+          const path = document.createElementNS(svg.namespaceURI, "path");
+          path.setAttribute("d", "M4 5l3 3-3 3M9 11h4");
+          svg.append(path);
+          mark.append(svg);
+        } else {
+          mark.append(make("i"), make("i"), make("i"), make("i"));
+        }
+        line.append(mark);
       } else if (badge) {
         const mark = make("small", badge);
         if (["reply", "approval", "review", "confirmation"].includes(state)) mark.dataset.tone = "waiting";
         line.append(mark);
       }
+      if (last && !state) line.append(make("small", "上次打开"));
       if (pin) {
-        const pinned = settings.sessions.includes(item.id);
-        const button = action(pinned ? "−" : "+", () => save("sessions", item.id));
+        const pinned = pin === "project" ? projectPins.has(item.id) : settings.sessions.includes(item.id);
+        const button = action(pinned ? "−" : "+", () => pin === "project"
+          ? save("project-session-pin", item.project, {session:item.id}) : save("sessions", item.id));
         button.className = "agy-side-pin";
-        button.title = pinned ? "取消置顶" : "置顶";
+        button.title = pin === "project" ? "在此项目置顶" : "全局置顶";
         button.setAttribute("aria-label", button.title + " " + item.title);
+        button.setAttribute("aria-pressed", String(pinned));
         line.append(button);
       }
       return line;
@@ -1449,13 +1585,12 @@
         .toSorted((a, b) => a[1].localeCompare(b[1])).map(([id, title]) => new Option(title, id)));
       picker.dataset.projectKey = projectKey;
     }
-    if (sidebarProject && !Object.hasOwn(projects, sidebarProject)) sidebarProject = "";
     picker.value = sidebarProject;
-    sidebarPanel.querySelector(".agy-side-limit").value = String(settings.limit);
+    sidebarPanel.querySelector(".agy-side-limit").value = String(limit);
     const pinProject = sidebarPanel.querySelector(".agy-side-project-pin");
     pinProject.hidden = !sidebarProject;
     pinProject.textContent = (settings.projects.includes(sidebarProject) ? "取消置顶项目" : "置顶项目");
-    const pinned = settings.sessions.map(id => byId.get(id)).filter(Boolean).map(item => row(item, true));
+    const pinned = settings.sessions.map(id => byId.get(id)).filter(Boolean).map(item => row(item, "global"));
     for (const id of settings.projects.filter(id => projects[id])) {
       const line = make("div", "", "agy-side-row");
       const unpin = action("−", () => save("projects", id));
@@ -1466,31 +1601,43 @@
       pinned.unshift(line);
     }
     const recent = sessions.filter(item => !sidebarProject || item.project === sidebarProject);
+    const priority = item => projectPins.has(item.id) ? 0 : item.id === projectView.lastSession ? 1 : 2;
+    if (sidebarProject) recent.sort((a, b) => priority(a) - priority(b));
     function fill(kind, title, count, children) {
       const section = sidebarPanel.querySelector(`[data-group="${kind}"]`);
       section.hidden = kind !== "recent" && !children.length;
       const toggle = section.querySelector(".agy-side-toggle");
       const body = section.lastElementChild;
       toggle.firstElementChild.textContent = title;
+      toggle.title = title;
       toggle.lastElementChild.textContent = count ?? "";
+      if (children.length === body.childElementCount &&
+          children.every((child, index) => child.isEqualNode(body.children[index]))) return;
       const active = document.activeElement;
       const href = body.contains(active) ? active.closest(".agy-side-row")?.querySelector("a").getAttribute("href") : null;
       body.replaceChildren(...children);
       if (href) {
         const link = body.querySelector(`a[href="${CSS.escape(href)}"]`);
-        const target = active.matches("button") ? link?.nextElementSibling : link;
+        const target = active.matches("button") ? link?.parentElement.querySelector(".agy-side-pin") : link;
         (target || toggle).focus({preventScroll:true});
       }
     }
     const dynamicTitle = unread.length ? (activity.running.length || activity.pending?.length ? "未读 / 进行中" : "未读") : "进行中";
     fill("activity", dynamicTitle, dynamic.length, dynamic.map(item => row(item)));
     fill("pinned", "已置顶", pinned.length, pinned);
-    const shown = recent.slice(0, settings.limit || undefined);
-    fill("recent", "最近会话", null, shown.length ? shown.map(item => row(item, true))
+    const shown = recent.slice(0, limit || undefined);
+    const last = recent.find(item => item.id === projectView.lastSession);
+    const openLast = sidebarPanel.querySelector(".agy-side-open-last");
+    openLast.hidden = !last;
+    const recentBody = sidebarPanel.querySelector("#agy-usage-sidebar-recent");
+    recentBody.hidden = !(sidebarProject ? projectView.expanded ?? true : sessionStorage.getItem(recentBody.id) === "true");
+    recentBody.previousElementSibling.firstElementChild.setAttribute("aria-expanded", String(!recentBody.hidden));
+    fill("recent", projects[sidebarProject] || "最近会话", null, shown.length ? shown.map(item =>
+      row(item, sidebarProject ? "project" : "global", item.id === projectView.lastSession && item.id !== currentSession))
       : [make("p", "暂无最近会话", "agy-side-empty")]);
   }
 
-  state.render = ({ sessions, quotas, completed, preview = {}, activity = null, fileResult = null, sidebar, children = {}, display, displayReceipt }) => {
+  state.render = ({ sessions, quotas, completed, preview = {}, activity = null, fileResult = null, sidebar, children = {}, display, displayReceipt, diagnostic }) => {
     if (displayReceipt?.id === displayChanges?.id && displayReceipt) {
       displayChanges = undefined;
       if (displayReceipt.error) state.displayNotice?.(displayReceipt.error);
@@ -1536,37 +1683,35 @@
         return {label:label + " " + remaining, reset: reset ? reset.split("北京时间 ")[1] : "暂无重置时间", low};
       };
       const stats=bar.usage.pills;
-      const assign=(index,text,detail,short=text)=>{
+      const assign=(index,text,detail,expanded="")=>{
         const pill=stats[index];
-        if (pill.text.textContent!==text) {
-          pill.text.textContent=text;
-          const label = index === 4 ? detail.value : text;
-          pill.button.setAttribute("aria-label",label&&label!=="—" ? pill.name+"："+label : pill.name);
-        }
-        if (index < 3 && pill.short.textContent !== short) pill.short.textContent = short;
+        if (pill.text.textContent!==text) pill.text.textContent=text;
+        if (pill.expanded && pill.expanded.textContent!==expanded) pill.expanded.textContent=expanded;
+        const label = index === 4 ? detail.value : text + expanded + (pill.steps?.textContent || "");
+        const accessible = label&&label!=="—" ? pill.name+"："+label : pill.name;
+        if (pill.button.getAttribute("aria-label") !== accessible) pill.button.setAttribute("aria-label",accessible);
         pill.button.detail=detail;
       };
+      const speed = usage.speed == null ? "" : decimal(usage.speed)+" tok/s";
       const roundsMeta = usage.compactions == null ? "" : " · 压缩 "+value(usage.compactions)+" 次";
       const rounds=usage.turns == null ? "暂无数据" : value(usage.turns)+" 轮 "+value(usage.steps)+" 步"+roundsMeta;
-      assign(0, (usage.turns == null ? "会话 —" : value(usage.turns)+" 轮")
-        +(usage.compactions ? " · 压缩 "+value(usage.compactions)+" 次" : "")
-        +(usage.speed == null ? "" : " · "+decimal(usage.speed)+" tok/s"), {
+      const steps = usage.steps == null ? "" : " · "+compact.format(usage.steps)+" 步";
+      if (stats[0].steps.textContent !== steps) stats[0].steps.textContent = steps;
+      assign(0, usage.turns == null ? "— 轮" : compact.format(usage.turns)+" 轮", {
         title:"会话统计",value:rounds,rows:[
           ["对话轮数 / 步骤",usage.turns == null ? "暂无数据" : value(usage.turns)+" 轮 "+value(usage.steps)+" 步"],
           ["上下文压缩",usage.compactions == null ? "暂无数据" : value(usage.compactions)+" 次"],
           ["模型生成用时",duration(usage.model_seconds)],["工具调用用时",duration(usage.tool_seconds)],
           ["平均首 Token（TTFT）",usage.average_ttft == null ? "暂无数据" : decimal(usage.average_ttft)+" 秒"],
-          ["最近输出速率",usage.speed == null ? "暂无数据" : decimal(usage.speed)+" tok/s"]
-        ], speeds:usage.speed_history}, usage.turns == null ? "会话 —" : value(usage.turns)+"轮");
-      assign(1, (usage.total == null ? "Token —" : compact.format(usage.total)+" tok")
-        +(usage.hit == null ? "" : " · 命中 "+decimal(usage.hit)+"%"), {
-        title:"Token 用量",value:value(usage.total)+" tok",rows:[
-          ["缓存命中",usage.hit == null ? "暂无数据" : decimal(usage.hit)+"%"],
-          ["未缓存输入",value(usage.uncached)+" tok"],["缓存读取",value(usage.cached)+" tok"],
-          ["缓存写入",value(usage.written)+" tok"],["输出",value(usage.output)+" tok"]
-        ]}, usage.total == null ? "Token —" : compact.format(usage.total));
+          ["最近输出速率",speed || "暂无数据"]
+        ], speeds:usage.speed_history}, speed ? " · "+speed : "");
+      assign(1, "命中 " + (usage.hit == null ? "—" : decimal(usage.hit) + "%"), {
+        title:"Token 用量",tokens:{total:usage.total,hit:usage.hit,rows:[
+          ["uncached","未缓存输入",usage.uncached],["cached","缓存读取",usage.cached],
+          ["written","缓存写入",usage.written],["output","模型输出",usage.output]
+        ]}}, usage.total == null ? "" : " · "+compact.format(usage.total)+" tok");
       const contextReading = [context, contextPercent].filter(Boolean).join(" · ");
-      assign(2,contextReading,{
+      assign(2,contextPercent || (usage.waiting_for_call ? "待读数" : context),{
         title:"上下文",value:contextPercent || windowLimit,progress:usage.context,progressTone:usage.context >= 100 ? "warn" : "",
         rows:[["已用（调用估算）",usage.used == null ? "—" : value(usage.used)+" Token"],
           [usage.used == null ? "所选模型窗口" : "计算采用的窗口",limit ? value(limit)+" Token" : "—"],
@@ -1580,7 +1725,7 @@
               : usage.stale ? " · 上一条有效读数，下一条记录到达后更新" : "")
             + (usage.clamped ? " · 超出记录上限，按已用量计" : "")
             + (usage.model_limit ? "" : " · 暂未读取到模型窗口")
-      }, contextPercent || (usage.waiting_for_call ? "待读数" : context));
+      }, contextPercent && usage.used != null && limit ? " · "+context : "");
       const periods=[period("5h","5h"),period("weekly","周")].filter(Boolean);
       stats[3].button.hidden=!periods.length;
       stats[3].button.toggleAttribute("data-low-quota", periods.some(item => item.low));
@@ -1613,8 +1758,8 @@
           : "按本轮计划文件中的任务清单统计。"
       });
       stats[5].button.detail = {
-        title:"会话用量",value:"",rows:[
-          ["会话统计",rounds],["最近输出速率",usage.speed == null ? "—" : decimal(usage.speed)+" tok/s"],
+        title:"会话用量",value:"",modelCompare:inSideQuestion(input),rows:[
+          ["会话统计",rounds],["最近输出速率",speed || "—"],
           ["Token 用量",value(usage.total)+" tok"],["缓存命中",usage.hit == null ? "—" : decimal(usage.hit)+"%"],
           ["上下文",contextReading || "—"]
         ]
@@ -1628,6 +1773,18 @@
     updateHeader(sessions, preview, activity);
     updateSidebar(activity, sidebar);
     state.updateTaskOverviews?.({sessions, quotas, activity, children});
+    if (diagnostic) {
+      const reading = sessions.find(item => item.id === currentConversation()) || sessions[0];
+      const quota = quotas[reading?.model];
+      const usage = reading?.usage;
+      const slot = [...bars.entries()].find(([input]) => conversation(input) === reading?.id && model(input) === reading?.model)?.[1];
+      state.diagnostic = {...diagnostic, model:reading?.model, mount:Boolean(slot?.isConnected),
+        quotaGroup:quota?.group, windows:quota?.buckets.map(({window, reset, remaining}) => ({window, reset, remaining})) || [],
+        context:usage?.used != null
+          ? {model:usage.call_model, stale:usage.stale, compaction:usage.before_compaction, limit:usage.context_limit}
+          : null};
+      state.refreshDiagnostic?.();
+    }
   };
   state.remove = () => {
     projectEvents.abort();
