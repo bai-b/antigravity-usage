@@ -73,7 +73,9 @@
 
 ## 技能面板中文描述
 
-聊天输入框的斜杠面板里，技能与 MCP 条目的描述由 `web/skill-i18n.js` 在显示层替换为中文：按条目名称查表（`ZH`），只改 DOM 里那一段描述文字，原文留在 `dataset.agyDescEn` 并挂到 `title` 上（悬停可看英文）。
+聊天输入框的斜杠面板里，技能与 MCP 条目的描述由 `web/skill-i18n.js` 在显示层换成中文：按条目名称查表（`ZH`），把译文写到 `data-agy-zh` 属性上，由 `theme.css` 的 `[data-agy-zh]::after { content: attr(data-agy-zh) }` 渲染，英文原文留在文本节点里挂到 `data-agy-desc-en`。
+
+**不要改回 `textContent`。** 那段描述是 React 渲染的文本节点，直接改写会让 React 记的节点引用失配，面板一旦重新渲染就抛 `NotFoundError: removeChild`，整棵 React 树被卸载成白屏。属性 + 伪元素是纯展示层，React 侧完全无感。
 
 - 不改 SKILL.md、`skills/` 目录、`plugin.json` 或任何注册表数据，卸载插件即恢复原样。
 - 面板重新渲染（输入过滤、重新打开）后由 MutationObserver 自动补译；新增技能或 MCP 条目时在 `ZH` 里加一条 `"名称": "中文描述"` 即可，未收录的条目保持英文。

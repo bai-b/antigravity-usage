@@ -2,8 +2,8 @@
   // 只改聊天输入框斜杠面板里“显示出来的”描述文字：技能/MCP 条目按名称查中文表，
   // 原文仍保留在 DOM（dataset.agyDescEn）并挂在悬停 title 上，文件与注册表一律不动。
   const state = window.__agyUsageStatus;
-  if (!state || state.skillI18n === 103) return;
-  state.skillI18n = 103;
+  if (!state || state.skillI18n === 104) return;
+  state.skillI18n = 104;
   const ZH = {
     "btw": "不打断主对话，快速问一句。",
     "goal": "持续执行，直到指定目标完全达成。",
@@ -54,12 +54,12 @@
     const name = spans[1] && spans[1].textContent.trim();
     const text = name && ZH[name];
     if (!text) return;
-    if (desc.textContent === text) { desc.dataset.agyZh = "1"; return; }
-    if (!desc.dataset.agyDescEn) desc.dataset.agyDescEn = desc.textContent;
-    desc.dataset.agyZh = "1";
-    desc.textContent = text;
-    desc.title = desc.dataset.agyDescEn;
+    // 只写属性，绝不改写 React 管的文本节点。直接改 textContent 会打乱 React 记的
+    // 文本节点引用，面板一刷新就抛 NotFoundError: removeChild，整棵树被卸掉 → 白屏。
     option.dataset.agyI18n = name;
+    if (desc.getAttribute("data-agy-zh") === text) return;
+    desc.setAttribute("data-agy-desc-en", desc.textContent.trim());
+    desc.setAttribute("data-agy-zh", text);
   }
   function sweep() {
     queued = 0;

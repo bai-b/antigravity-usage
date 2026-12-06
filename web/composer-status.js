@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 103) return;
+  if (window[key]?.version === 104) return;
   window[key]?.remove();
-  const state = window[key] = { version: 103, request: null };
+  const state = window[key] = { version: 104, request: null };
   const projectEvents = new AbortController();
   const sidebarSelector = '[role="navigation"][aria-label="Sidebar"], nav[aria-label="Sidebar"]';
   let dropSidebar;

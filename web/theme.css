@@ -133,3 +133,16 @@
     select:is(:hover) { background: var(--agy-usage-hover); }
   }
 }
+
+/* 斜杠面板的中文描述：中文由 ::after 渲染，英文原文留在文本节点里一字不动。
+   早先直接写 textContent 会打乱 React 对文本节点的记账，面板一过滤就抛
+   NotFoundError: removeChild，整页被卸载成白屏；属性 + 伪元素没有这个副作用。 */
+[data-agy-zh] {
+  font-size: 0 !important;
+}
+
+[data-agy-zh]::after {
+  content: attr(data-agy-zh);
+  font-size: 12px;
+  line-height: 16px;
+}
