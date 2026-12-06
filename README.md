@@ -61,4 +61,21 @@
 
 云端也可以出包：`.github/workflows/release.yml` 在推送 `V*` 标签时用 Windows runner 构建并发布，`--actions` 模式即走这条路径。本地脚本适合离线或需要立刻看到产物时用，两种方式互为备份。
 
+## 界面规范（Apple HIG）
+
+界面按 Apple Human Interface Guidelines 重做，全部样式集中在 `web/theme.css`（设计变量）与 `web/dashboard.css`（版式），应用内看板与独立预览共用同一套文件。
+
+- 字号 13px / 行高 1.38，字体优先 SF Pro（`-apple-system`、`Segoe UI Variable Text`、`PingFang SC`）。
+- 颜色、圆角、阴影、动效时长都走 `--agy-usage-*` 变量，浅色/深色由 `light-dark()` 切换，不写死色值；新增界面请先用变量，缺变量时在 `theme.css` 补一条而不是就近写死。
+- 控件 28px、卡片圆角 10px、分割线 1px 半透明、聚焦环 2px 主色；工具栏为半透明材质并吸顶。
+- 应用内看板在 shadow DOM 里渲染，主题变量挂在 `:where(:root, :host)`，选择器用 `:is(html, :host)` 才能命中。
+- 改完样式后可用 `runtime\python.exe -B dashboard.py --serve <任意 token>` 起独立预览，地址形如 `http://127.0.0.1:62094/<token>/`。
+
+## 技能面板中文描述
+
+聊天输入框的斜杠面板里，技能与 MCP 条目的描述由 `web/skill-i18n.js` 在显示层替换为中文：按条目名称查表（`ZH`），只改 DOM 里那一段描述文字，原文留在 `dataset.agyDescEn` 并挂到 `title` 上（悬停可看英文）。
+
+- 不改 SKILL.md、`skills/` 目录、`plugin.json` 或任何注册表数据，卸载插件即恢复原样。
+- 面板重新渲染（输入过滤、重新打开）后由 MutationObserver 自动补译；新增技能或 MCP 条目时在 `ZH` 里加一条 `"名称": "中文描述"` 即可，未收录的条目保持英文。
+
 界面整理参考 [unslop](https://heydamir.design/unslop)，作者 Damir Sokolovsky，CC BY 4.0。运行时许可与来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。

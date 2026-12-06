@@ -3,14 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:,">
   <title>Antigravity 用量</title>
   <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="dashboard.css">
   <script defer src="dashboard.js"></script>
 </head>
 <body>
-<div class="shell" data-agy-dashboard-shell>
-  <header class="head">
+<header class="head" role="banner">
+  <div class="head-inner">
     <div class="headline">
       <h1>用量看板</h1>
     </div>
@@ -25,6 +27,13 @@
       </div>
       <div class="head-tools">
         <button id="display-trigger" type="button" class="ghost icon" aria-label="显示设置" title="显示设置" popovertarget="display-settings">⋯</button>
+        <button id="refresh" type="button" class="ghost icon" aria-label="刷新" title="刷新">↻</button>
+        <button id="close-dashboard" type="button" class="ghost icon" hidden aria-label="关闭用量看板" title="关闭（Esc）">×</button>
+      </div>
+    </div>
+  </div>
+</header>
+
         <div id="display-settings" class="dropdown-panel" popover="auto">
           <h2>显示设置</h2>
           <label class="session-scope" id="composer-display-setting" hidden>底栏仅显示图标<input id="composer-icons" type="checkbox" role="switch"></label>
@@ -37,12 +46,8 @@
           </details>
           <p class="dim" id="display-notice" role="status"></p>
         </div>
-        <button id="refresh" type="button" class="ghost icon" aria-label="刷新" title="刷新">↻</button>
-        <button id="close-dashboard" type="button" class="ghost icon" hidden aria-label="关闭用量看板" title="关闭（Esc）">×</button>
-      </div>
-    </div>
-  </header>
 
+<div class="shell">
   <div class="filters">
     <select id="date-range" aria-label="时间范围" class="filter-chip">
       <option value="all">全部时间</option><option value="today">当天</option><option value="24h">最近 24 小时</option>
@@ -94,7 +99,7 @@
   </div>
 
   <div id="overview-panel" class="overview" role="tabpanel" aria-labelledby="tab-daily" tabindex="0">
-  <div class="summary" id="tiles" aria-label="汇总指标"></div>
+  <div class="summary" id="tiles" role="group" aria-label="汇总指标"></div>
   <section class="card summary-card">
     <div id="chart-area" class="chart-area">
 
@@ -125,6 +130,15 @@
     </div>
     <div id="usage-heat-chart" hidden>
       <div class="health-controls heat-toolbar">
+        <div class="health-legend" aria-label="用量热力图图例">
+          <span>低 <span class="heat-scale" aria-hidden="true">
+            <i class="health-cell heat-usage" data-level="1"></i><i class="health-cell heat-usage" data-level="2"></i>
+            <i class="health-cell heat-usage" data-level="3"></i><i class="health-cell heat-usage" data-level="4"></i>
+            <i class="health-cell heat-usage" data-level="5"></i>
+          </span> 高</span>
+          <span>空格表示无记录</span>
+          <span id="usage-heat-unpriced"><i class="health-cell heat-unpriced" aria-hidden="true"></i>有记录，未能计价</span>
+        </div>
         <button id="usage-heat-picker-caption" class="ghost dropdown-trigger" type="button" popovertarget="usage-heat-picker" disabled>全部模型</button>
       </div>
       <div id="usage-heat-picker" class="health-picker dropdown-panel" popover="auto">
@@ -133,15 +147,6 @@
           <button id="usage-heat-all" class="ghost" type="button">显示全部</button>
         </div>
         <div id="usage-heat-options" class="health-options" role="group" aria-labelledby="usage-heat-picker-hint"></div>
-      </div>
-      <div class="health-legend" aria-label="用量热力图图例">
-        <span>低 <span class="heat-scale" aria-hidden="true">
-          <i class="health-cell heat-usage" data-level="1"></i><i class="health-cell heat-usage" data-level="2"></i>
-          <i class="health-cell heat-usage" data-level="3"></i><i class="health-cell heat-usage" data-level="4"></i>
-          <i class="health-cell heat-usage" data-level="5"></i>
-        </span> 高</span>
-        <span>空格表示无记录</span>
-        <span id="usage-heat-unpriced"><i class="health-cell heat-unpriced" aria-hidden="true"></i>有记录，未能计价</span>
       </div>
       <div id="usage-heat-grid" class="health-grid"></div>
     </div>
@@ -252,7 +257,7 @@
     <div class="scroll" id="table-area" role="region" aria-label="用量明细"></div>
   </section>
 
-  <footer>
+  <footer role="contentinfo">
     <div class="footer-line"><p id="coverage">本机 Antigravity 桌面端 · UTC+08:00</p>
       <p id="state"></p><button id="update-check" type="button" hidden>检查更新</button></div>
     <p id="pricing"></p>

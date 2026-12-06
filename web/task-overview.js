@@ -694,6 +694,7 @@
     state.openTaskSearch(control, true);
   }, {capture:true, signal:lifecycle.signal});
   state.installTaskOverview = css => {
+    for (const stale of document.querySelectorAll("[data-agy-task-style]")) stale.remove();
     const style = element("style", css);
     style.setAttribute("data-agy-task-style", "");
     document.head.append(style);

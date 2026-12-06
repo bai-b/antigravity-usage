@@ -48,9 +48,9 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 96
+BAR_VERSION = 103
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
-HTML = (WEB / "dashboard.html").read_text(encoding="utf-8").split("<body>", 1)[1].split("</body>", 1)[0]
+HTML = re.search(r"<body[^>]*>(.*?)</body>", (WEB / "dashboard.html").read_text(encoding="utf-8"), re.S).group(1)
 ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),
                      "theme": (WEB / "theme.css").read_text(encoding="utf-8")})
 VIEW = (WEB / "dashboard.js").read_text(encoding="utf-8")
@@ -61,6 +61,7 @@ INSTALL = (
     + "\n" + (WEB / "file-menu.js").read_text(encoding="utf-8")
     + "\n" + (WEB / "task-overview.js").read_text(encoding="utf-8")
     + "\nwindow.__agyUsageStatus.installTaskOverview(" + json.dumps((WEB / "task-overview.css").read_text(encoding="utf-8")) + ");"
+    + "\n" + (WEB / "skill-i18n.js").read_text(encoding="utf-8")
 )
 LOG = logging.getLogger("composer-status")
 CONNECTION_ERRORS = (OSError, ValueError, WebSocketException)

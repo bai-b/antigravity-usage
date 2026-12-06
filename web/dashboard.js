@@ -479,7 +479,7 @@ function shares(models) {
   const sum = (items, field) => items.reduce((total, item) => total + (item[field] ?? 0), 0);
   const rest = ordered.slice(6);
   if (rest.length) rows.push({model:"其他模型", total:sum(rest, "total"), usd:rest.some(row => row.usd != null) ? sum(rest, "usd") : null});
-  const colors = ["#5796e6", "#e9af35", "#4bb898", "#a78be3", "#df7c7c", "#6bb9c7", "#a0a0a0"];
+  const colors = ["#0a6fd8", "#e8912a", "#1f9e6a", "#8b5cd6", "#d9534f", "#3f9fb5", "#8e8e93"];
   const area = element("div", null, "share-rings");
   for (const [field, label, format] of [["total", "Token", short], ["usd", "参考费用", usd]]) {
     const total = sum(rows, field);
