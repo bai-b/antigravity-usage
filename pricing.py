@@ -388,6 +388,10 @@ class PriceBook:
         route = routes.get(title_key(label)) or routes.get(SEED["route_ids"].get(raw))
         if route and "worker" not in raw and row.get("recorded_phase") != "implementing":
             return route[0]
+        if "worker" in raw and routes:
+            executors = {pair[1] for pair in routes.values() if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[1] in self.models}
+            if len(executors) == 1:
+                return next(iter(executors))
         for suffix in ("-high", "-medium", "-low", "-xhigh", "-tiered", "-a", "-n", "-p", "-trial"):
             if raw.endswith(suffix) and raw[:-len(suffix)] in self.models:
                 return raw[:-len(suffix)]
@@ -408,13 +412,22 @@ class PriceBook:
 
     def rate(self, row):
         model = self.model(row)
-        rate = current_at(self.models.get(model, {}), row["day"])
+        timeline = self.models.get(model, {})
+        rate = current_at(timeline, row["day"])
+        if not rate and isinstance(timeline, dict):
+            non_empty = {day: entry for day, entry in timeline.items() if isinstance(entry, dict) and entry}
+            rate = current_at(non_empty, row["day"])
         if not rate:
             return None
         if threshold := rate.get("threshold"):
             context = row["uncached"] + row["cached"] + row["written"]
             if context > threshold or context == threshold and rate.get("inclusive"):
-                rate = rate["higher"]
+                higher = rate.get("higher") or {}
+                if any(higher.get(k) is not None for k in ("input", "read", "write", "output")):
+                    rate = {k: (higher.get(k) if higher.get(k) is not None else rate.get(k))
+                            for k in ("input", "read", "write", "output")}
+                else:
+                    rate = higher
         if any(rate.get(name) is None and row[field] for name, field in
                (("input", "uncached"), ("read", "cached"), ("write", "written"), ("output", "output"))):
             return None

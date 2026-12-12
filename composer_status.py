@@ -36,7 +36,7 @@ except ImportError:  # older installs ship without the self-heal module
         return None
 
 from usage import (APP_DATA, LOOPBACK, ROOT, TZ, UUID, Usage, catalog_limit, catalog_selection, checkpoint_indexes, conversation_projects,
-                   count_tokens, executor_runs, latest_usd_cny, message, LaunchModelCatalog, model_family, model_label, nested,
+                   count_tokens, effective_seconds, executor_runs, latest_usd_cny, message, LaunchModelCatalog, model_family, model_label, nested,
                    quota_refresh_delay, quota_snapshot, quotas_by_model, read_number, readonly, reference_total, report_options, retain_quota,
                    seconds, wire_fields)
 
@@ -48,16 +48,12 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 104
+BAR_VERSION = 109
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
-HTML = re.search(r"<body[^>]*>(.*?)</body>", (WEB / "dashboard.html").read_text(encoding="utf-8"), re.S).group(1)
-ASSETS = json.dumps({"html": HTML, "css": (WEB / "dashboard.css").read_text(encoding="utf-8"),
-                     "theme": (WEB / "theme.css").read_text(encoding="utf-8")})
-VIEW = (WEB / "dashboard.js").read_text(encoding="utf-8")
+BASE_ASSETS = json.dumps({"theme": (WEB / "theme.css").read_text(encoding="utf-8")})
 INSTALL = (
     BAR
-    + "\nwindow.__agyUsageStatus.install(" + ASSETS + ");"
-    + "\ntry {" + VIEW + "\n} catch (error) { console.error('[agy-usage] dashboard bundle failed', error); }"
+    + "\nwindow.__agyUsageStatus.install(" + BASE_ASSETS + ");"
     + "\n" + (WEB / "file-menu.js").read_text(encoding="utf-8")
     + "\n" + (WEB / "task-overview.js").read_text(encoding="utf-8")
     + "\nwindow.__agyUsageStatus.installTaskOverview(" + json.dumps((WEB / "task-overview.css").read_text(encoding="utf-8")) + ");"
@@ -65,6 +61,64 @@ INSTALL = (
 )
 LOG = logging.getLogger("composer-status")
 CONNECTION_ERRORS = (OSError, ValueError, WebSocketException)
+IDLE_POLL_SECONDS = 0.35
+FAST_POLL_SECONDS = 0.05
+TARGET_REFRESH_SECONDS = 2.0
+RENDER_HEARTBEAT_SECONDS = 5.0
+_DAEMON_PORTS_CACHE = (None, {"http": frozenset(), "https": frozenset()}, "")
+
+
+@lru_cache(maxsize=1)
+def dashboard_bundle():
+    html = re.search(r"<body[^>]*>(.*?)</body>", (WEB / "dashboard.html").read_text(encoding="utf-8"), re.S).group(1)
+    assets = json.dumps({"html": html, "css": (WEB / "dashboard.css").read_text(encoding="utf-8")})
+    view = (WEB / "dashboard.js").read_text(encoding="utf-8")
+    return (
+        "try {" + view + "\n} catch (error) { console.error('[agy-usage] dashboard bundle failed', error); }"
+        + "\nwindow.__agyUsageStatus.installDashboard(" + assets + ");"
+    )
+
+
+def _daemon_app_ports():
+    global _DAEMON_PORTS_CACHE
+    folder = APP_DATA / "daemon"
+    entries = []
+    try:
+        with os.scandir(folder) as iterator:
+            for entry in iterator:
+                name = entry.name
+                if name.startswith("hub_") and name.endswith(".json"):
+                    try:
+                        st = entry.stat()
+                        entries.append((name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+    except OSError:
+        return {"http": frozenset(), "https": frozenset()}, ""
+    entries.sort()
+    signature = tuple(entries)
+    if _DAEMON_PORTS_CACHE[0] == signature:
+        return _DAEMON_PORTS_CACHE[1], _DAEMON_PORTS_CACHE[2]
+    ports = {"http": set(), "https": set()}
+    latest_mtime = -1
+    latest_version = ""
+    for name, mtime_ns, _ in entries:
+        try:
+            info = json.loads((folder / name).read_bytes())
+            if not isinstance(info, dict):
+                continue
+            for scheme, field in (("http", "httpPort"), ("https", "httpsPort")):
+                value = info.get(field)
+                if type(value) is int:
+                    ports[scheme].add(value)
+            if mtime_ns > latest_mtime and isinstance(info.get("lsVersion"), str):
+                latest_mtime = mtime_ns
+                latest_version = info["lsVersion"]
+        except (OSError, ValueError, AttributeError):
+            continue
+    frozen = {"http": frozenset(ports["http"]), "https": frozenset(ports["https"])}
+    _DAEMON_PORTS_CACHE = (signature, frozen, latest_version)
+    return frozen, latest_version
 
 
 def desktop_launch():
@@ -73,29 +127,28 @@ def desktop_launch():
     return int(lines[0]), lines[1] if len(lines) > 1 and lines[1] else str(marker.stat().st_mtime_ns)
 
 
-def desktop_pages(launch=None):
+def desktop_pages(launch=None, *, diagnose=False):
     port, _ = launch or desktop_launch()
     if not 1024 <= port <= 65535:
-        return {}
-    app_ports = set()
-    for config in (APP_DATA / "daemon").glob("hub_*.json"):
-        try:
-            value = json.loads(config.read_bytes()).get("httpsPort")
-            if type(value) is int:
-                app_ports.add(value)
-        except (OSError, ValueError, AttributeError):
-            continue
+        return ({}, [], {"http": frozenset(), "https": frozenset()}, "") if diagnose else {}
+    app_ports, latest_version = _daemon_app_ports()
     with LOOPBACK.open(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
         targets = json.load(response)
     pages = {}
+    raw_urls = []
     for target in targets:
-        page = urlsplit(target.get("url", ""))
+        if target.get("type") != "page":
+            continue
+        raw_url = target.get("url", "")
+        if diagnose and raw_url and not raw_url.startswith("data:"):
+            raw_urls.append(raw_url)
+        page = urlsplit(raw_url)
         debug = urlsplit(target.get("webSocketDebuggerUrl", ""))
-        if (target.get("type") == "page" and page.scheme == "https" and page.hostname == "127.0.0.1"
-                and page.port in app_ports and debug.scheme == "ws" and debug.hostname == "127.0.0.1"
+        if (page.scheme in app_ports and page.hostname == "127.0.0.1"
+                and page.port in app_ports[page.scheme] and debug.scheme == "ws" and debug.hostname == "127.0.0.1"
                 and debug.port == port and re.fullmatch(r"/devtools/page/[A-Fa-f0-9]+", debug.path)):
-            pages[target["id"]] = target["webSocketDebuggerUrl"], page.netloc
-    return pages
+            pages[target["id"]] = target["webSocketDebuggerUrl"], f"{page.scheme}://127.0.0.1:{page.port}"
+    return (pages, raw_urls, app_ports, latest_version) if diagnose else pages
 
 
 def evaluate(ws, expression):
@@ -116,7 +169,7 @@ def evaluate(ws, expression):
 
 
 def renderer_code(authority, script):
-    origin = json.dumps("https://" + authority)
+    origin = json.dumps(authority if "://" in authority else "https://" + authority)
     return "if(location.origin===" + origin + "){\n" + script + "\n}"
 
 
@@ -179,12 +232,12 @@ def active_context(rows, selected, catalog, window_mode="", *, prices=None, sinc
     if selected:
         for index in range(len(rows) - 1, -1, -1):
             row = rows[index]
-            if row.get("context") is not None:
+            if row.get("actual") is not None or row.get("context") is not None:
                 if correlates(row, index):
                     source = row
                 # An observed call from a different model supersedes older data.
                 break
-    used = source.get("context") if source else None
+    used = (source.get("actual") if source.get("actual") is not None else source.get("context")) if source else None
     configured = catalog_limit(selection)
     call_limit = source.get("limit") if source else None
     context_limit = (call_limit or (catalog_limit(row_selection(source)) if source else None) or configured)
@@ -280,7 +333,7 @@ def step_statistics(path, usage_rows, prices):
             input_tokens = sum(row["uncached"] + row["cached"] + row["written"] for row in rows)
             start, end = turn.pop("start"), turn.pop("end")
             details.append({**turn, "elapsed": end - start if start is not None and end is not None and end >= start else None,
-                            "model_seconds": sum(row["seconds"] or 0 for row in model_rows) if any(row["seconds"] for row in model_rows) else None,
+                            "model_seconds": sum(secs for row in model_rows if (secs := effective_seconds(row))) if any(effective_seconds(row) for row in model_rows) else None,
                             "ttft": sum(timings) / len(timings) if timings else None,
                             "cached": sum(row["cached"] for row in rows), "input": input_tokens,
                             "tokens": sum(map(count_tokens, rows)), "usd": reference_total(rows, prices)})
@@ -760,13 +813,14 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
                 **display_stats, "task_progress": progress, **context_metrics}
     recent = rows[-1]
     speed_history = [
-        round(row["output"] / row["seconds"], 1) for row in reversed(rows[-60:])
-        if row["seconds"] and row["output"] and row.get("recorded_phase") not in ("checkpoint", "compaction")
+        round(row["output"] / secs, 1) for row in reversed(rows[-60:])
+        if row["output"] and row.get("recorded_phase") not in ("checkpoint", "compaction") and (secs := effective_seconds(row))
     ][:16]
     total = sum(map(count_tokens, rows))
     input_tokens = total - sum(row["output"] for row in rows)
     timings = [row["ttft"] for row in rows if row.get("ttft") is not None]
-    duration = sum(row["seconds"] or 0 for row in rows)
+    duration = sum(secs for row in rows if (secs := effective_seconds(row)))
+    recent_secs = effective_seconds(recent)
     return {
         "total": total,
         **display_stats,
@@ -778,7 +832,7 @@ def session_metrics(usage, conversation, selected="", catalog=None, window_mode=
         "written": sum(row["written"] for row in rows),
         "output": sum(row["output"] for row in rows),
         "hit": round(100 * sum(row["cached"] for row in rows) / input_tokens, 1) if input_tokens else None,
-        "speed": round(recent["output"] / recent["seconds"], 1) if recent["seconds"] else None,
+        "speed": round(recent["output"] / recent_secs, 1) if recent_secs else None,
         "speed_history": speed_history[::-1],
         **context_metrics,
     }
@@ -819,7 +873,7 @@ def remove_renderers(connections, targets):
 
 
 def poll(guard):
-    usage = Usage()
+    usage = Usage(max_cached=16)
     executor = ThreadPoolExecutor(max_workers=1)
     rate_executor = ThreadPoolExecutor(max_workers=2)
     history = Usage(persist_history=True, fx_executor=rate_executor)
@@ -841,6 +895,14 @@ def poll(guard):
 
     connections = {}
     targets = {}
+    launch = None
+    targets_due = 0.0
+    last_payloads = {}
+    last_render_at = {}
+    diag_state = None
+    empty_inputs_since = {}
+    empty_inputs_logged = set()
+
     def build_report(filters, snapshot=None, catalog=None, fx=None, force=False):
         budgets = sidebar_settings()["budgets"]
         quota = snapshot if filters.get("cycle") or filters.get("quota_view") else None
@@ -858,6 +920,7 @@ def poll(guard):
         if len(reports) > 40:
             reports.pop(next(iter(reports)))
         return {"report": dict(core, quota={k: v for k, v in (snapshot or {}).items() if not k.startswith("_")}, latest_fx=fx)}
+
     week_job = None
     rate_job = rate_executor.submit(latest_usd_cny)
     rate_due, week_due = 0, 0
@@ -891,16 +954,35 @@ def poll(guard):
                 pass
             if detached:
                 continue
-            try:
-                launch = desktop_launch()
-                targets = desktop_pages(launch)
-            except (OSError, ValueError, IndexError):
-                targets = {}
-                try:
-                    heal()
-                except Exception:
-                    LOG.debug("inspector self-heal failed", exc_info=True)
             now = time.monotonic()
+            if not targets or now >= targets_due:
+                try:
+                    launch = desktop_launch()
+                    targets, raw_urls, _, latest_ver = desktop_pages(launch, diagnose=True)
+                    targets_due = now + (TARGET_REFRESH_SECONDS if targets else 1.0)
+                    if targets:
+                        state_key = ("attached", tuple(sorted(origin for _, origin in targets.values())))
+                        if diag_state != state_key:
+                            LOG.info("Connected to %d Antigravity window(s) (ls=%s): %s",
+                                     len(targets), latest_ver or "unknown", ", ".join(state_key[1]))
+                            diag_state = state_key
+                    else:
+                        state_key = ("no-match", tuple(raw_urls[:4]), latest_ver)
+                        if diag_state != state_key:
+                            LOG.warning("CDP port %s reachable but 0 matching windows (ls=%s, seen pages=%s)",
+                                        launch[0], latest_ver or "unknown", raw_urls[:4])
+                            diag_state = state_key
+                except (OSError, ValueError, IndexError) as error:
+                    targets = {}
+                    targets_due = now + 1.0
+                    state_key = ("no-cdp", type(error).__name__)
+                    if diag_state != state_key:
+                        LOG.warning("Desktop CDP unavailable (%s): %s", type(error).__name__, error)
+                        diag_state = state_key
+                    try:
+                        heal()
+                    except Exception:
+                        LOG.debug("inspector self-heal failed", exc_info=True)
             if rate_job is not None and rate_job.done():
                 quote = completed_job(rate_job, "Latest exchange rate")
                 if quote is not None:
@@ -926,6 +1008,10 @@ def poll(guard):
                 connections.pop(key).close()
                 sent_sidebar.pop(key, None)
                 last_visits.pop(key, None)
+                last_payloads.pop(key, None)
+                last_render_at.pop(key, None)
+                empty_inputs_since.pop(key, None)
+                empty_inputs_logged.discard(key)
                 request = requests.pop(key, None)
                 if request:
                     request[2].cancel()
@@ -945,22 +1031,39 @@ def poll(guard):
                         sidebar = sidebar_snapshot(usage.app_data, activity)
                 except (OSError, sqlite3.Error):
                     pass
-            guard.settimeout(0.05)
             attached = False
+            fast_poll = False
             for key, (url, authority) in targets.items():
                 try:
                     if key not in connections:
                         connections[key] = create_connection(
                             url, timeout=3, suppress_origin=True, http_no_proxy=["127.0.0.1"]
                         )
+                        fast_poll = True
                     ws = connections[key]
                     probe = evaluate(ws, renderer_code(authority,
                         f"window.__agyUsageStatus?.version === {BAR_VERSION} && window.__agyUsageStatus.probe();"))
                     if probe is False:
                         evaluate(ws, renderer_code(authority, INSTALL))
+                        last_payloads.pop(key, None)
+                        last_render_at.pop(key, None)
                         probe = evaluate(ws, renderer_code(authority, "window.__agyUsageStatus.probe();"))
+                        fast_poll = True
                     if not probe:
                         continue
+                    if probe.get("needDashboard"):
+                        evaluate(ws, renderer_code(authority, dashboard_bundle()))
+                        probe = evaluate(ws, renderer_code(authority, "window.__agyUsageStatus.probe();")) or probe
+                        fast_poll = True
+                    if probe.get("inputs"):
+                        empty_inputs_since.pop(key, None)
+                        empty_inputs_logged.discard(key)
+                    elif probe.get("currentSession"):
+                        started_empty = empty_inputs_since.setdefault(key, now)
+                        if key not in empty_inputs_logged and now - started_empty >= 12.0:
+                            LOG.warning("Connected window %s has active session %s but 0 composer inputs detected (DOM selectors may have changed)",
+                                        authority, probe.get("currentSession"))
+                            empty_inputs_logged.add(key)
                     port = int(authority.rsplit(":", 1)[-1])
                     if launch[1] != catalogs.launch:
                         quota_cache.clear()
@@ -1064,9 +1167,22 @@ def poll(guard):
                                "preview": {"week_usd": week_usd, "rate": latest_rate}}
                     if key not in sent_sidebar or sent_sidebar[key] != sidebar:
                         payload["sidebar"] = sidebar
-                    payload = json.dumps(payload)
-                    evaluate(ws, renderer_code(authority, f"window.__agyUsageStatus.render({payload});"))
-                    sent_sidebar[key] = sidebar
+                    payload_json = json.dumps(payload)
+                    needs_render = (
+                        payload_json != last_payloads.get(key)
+                        or not probe.get("mounted", True)
+                        or completed is not None
+                        or file_result is not None
+                        or display_receipt is not None
+                        or now - last_render_at.get(key, 0.0) >= RENDER_HEARTBEAT_SECONDS
+                    )
+                    if needs_render:
+                        evaluate(ws, renderer_code(authority, f"window.__agyUsageStatus.render({payload_json});"))
+                        last_payloads[key] = payload_json
+                        last_render_at[key] = now
+                        sent_sidebar[key] = sidebar
+                    if pending or file_pending or change or completed is not None or file_result is not None or display_receipt is not None:
+                        fast_poll = True
                     if completed is not None:
                         requests.pop(key)
                     if file_result is not None:
@@ -1074,8 +1190,14 @@ def poll(guard):
                     attached = True
                 except CONNECTION_ERRORS:
                     sent_sidebar.pop(key, None)
+                    last_payloads.pop(key, None)
+                    last_render_at.pop(key, None)
+                    targets_due = 0.0
                     if key in connections:
                         connections.pop(key).close()
+            if requests or file_requests:
+                fast_poll = True
+            guard.settimeout(FAST_POLL_SECONDS if fast_poll else IDLE_POLL_SECONDS)
             if week_job is None and now >= week_due:
                 week_job = executor.submit(history.week_reference_usd)
     finally:
@@ -1083,6 +1205,86 @@ def poll(guard):
         rate_executor.shutdown(wait=False, cancel_futures=True)
         file_executor.shutdown(wait=False, cancel_futures=True)
         remove_renderers(connections, targets)
+
+
+def doctor():
+    ok = True
+    def report(status, label, detail):
+        nonlocal ok
+        if status == "FAIL":
+            ok = False
+        print(f"[{status}] {label}: {detail}")
+
+    # 1. CDP port & targets
+    pages = {}
+    try:
+        launch = desktop_launch()
+        pages, raw_urls, app_ports, latest_ver = desktop_pages(launch, diagnose=True)
+        if pages:
+            report("OK", "CDP & 窗口发现", f"CDP={launch[0]}, ls={latest_ver or '?'}, 匹配 {len(pages)} 个窗口 ({', '.join(o for _, o in pages.values())})")
+        else:
+            report("FAIL", "CDP & 窗口发现", f"CDP={launch[0]} 可达但匹配 0 个窗口 (ls={latest_ver or '?'}, 页面={raw_urls[:3]})")
+    except (OSError, ValueError, IndexError) as error:
+        report("FAIL", "CDP & 窗口发现", f"无法读取 DevToolsActivePort 或访问 CDP ({error})")
+
+    # 2. Sidecar UDP bridge
+    try:
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as channel:
+            channel.settimeout(0.8)
+            channel.connect(("127.0.0.1", LOCK_PORT))
+            channel.send(IPC_PING)
+            reply = channel.recv(64)
+            if reply == IPC_READY:
+                report("OK", "Sidecar 桥接", f"UDP {LOCK_PORT} 响应 ready")
+            else:
+                report("WARN", "Sidecar 桥接", f"UDP {LOCK_PORT} 响应 {reply!r}")
+    except OSError as error:
+        report("FAIL", "Sidecar 桥接", f"UDP {LOCK_PORT} 无响应 ({error})")
+
+    # 3. RPC model catalog & quota
+    if pages:
+        first_url, first_origin = next(iter(pages.values()))
+        port = int(first_origin.rsplit(":", 1)[-1])
+        catalog = LaunchModelCatalog().get(launch[1], port)
+        snap = quota_snapshot(https_port=port)
+        if catalog:
+            report("OK", "模型目录 RPC", f"端口 {port} 读取到 {len(catalog)} 个模型")
+        else:
+            report("FAIL", "模型目录 RPC", f"端口 {port} 未读取到模型目录")
+        if snap.get("available"):
+            report("OK", "额度快照 RPC", f"读取成功，共 {len(snap.get('groups', []))} 组额度")
+        else:
+            report("WARN", "额度快照 RPC", "暂不可用（可能未登录或限流）")
+
+        # 4. Live DOM injection check
+        try:
+            ws = create_connection(first_url, timeout=3, suppress_origin=True, http_no_proxy=["127.0.0.1"])
+            try:
+                info = evaluate(ws, renderer_code(first_origin, (
+                    "(() => { const s = window.__agyUsageStatus; if (!s) return null; "
+                    "const p = s.probe?.(); return {version: s.version, mounted: p?.mounted, "
+                    "inputs: p?.inputs?.length || 0, model: p?.inputs?.[0]?.model || '', "
+                    "dashboardLoaded: typeof s.createDashboard === 'function', "
+                    "nodes: document.querySelectorAll('[data-agy-usage], [data-agy-usage-bar], [data-agy-usage-sidebar], [class*=\"agy-usage\"]').length}; })()"
+                )))
+            finally:
+                ws.close()
+            if info and info.get("version") == BAR_VERSION:
+                report("OK", "前端 DOM 注入",
+                       f"v{info['version']}, mounted={info.get('mounted')}, inputs={info.get('inputs')}, "
+                       f"model={info.get('model') or '-'}, nodes={info.get('nodes')}, dashboardLoaded={info.get('dashboardLoaded')}")
+            else:
+                report("FAIL", "前端 DOM 注入", f"未检测到预期版本 v{BAR_VERSION}（实际={info}）")
+        except CONNECTION_ERRORS as error:
+            report("FAIL", "前端 DOM 注入", f"WebSocket 检查失败 ({error})")
+
+    # 5. Local data scale
+    hub_count = sum(1 for _ in (APP_DATA / "daemon").glob("hub_*.json"))
+    db_count = sum(1 for _ in (APP_DATA / "conversations").glob("*.db"))
+    hist_db = APP_DATA / "agy_usage_history_v5.sqlite"
+    hist_size = f"{hist_db.stat().st_size / 1024:.1f} KB (SQLite v5)" if hist_db.is_file() else "尚未生成 SQLite 缓存"
+    report("OK", "本机数据规模", f"hub_*.json={hub_count}, conversations/*.db={db_count}, 历史缓存={hist_size}")
+    return 0 if ok else 1
 
 
 def run():
@@ -1100,14 +1302,20 @@ def run():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--stop", action="store_true")
+    parser.add_argument("--doctor", action="store_true")
     args = parser.parse_args()
     if args.stop:
         with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as signal:
             signal.sendto(b"stop", ("127.0.0.1", LOCK_PORT))
+    elif args.doctor:
+        raise SystemExit(doctor())
     else:
         logs = Path(os.environ["LOCALAPPDATA"]) / "AntigravityUsage"
         logs.mkdir(exist_ok=True)
-        LOG.addHandler(RotatingFileHandler(logs / "composer.log", maxBytes=64000, backupCount=1, encoding="utf-8"))
+        handler = RotatingFileHandler(logs / "composer.log", maxBytes=64000, backupCount=1, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        LOG.setLevel(logging.INFO)
+        LOG.addHandler(handler)
         try:
             run()
         except Exception:

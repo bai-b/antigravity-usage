@@ -9,12 +9,14 @@ import gzip
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
 from statistics import median
 from tempfile import NamedTemporaryFile
 import time
+import zlib
 from urllib.error import URLError
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -27,13 +29,20 @@ APP_DATA = Path.home() / ".gemini" / "antigravity"
 TZ = timezone(timedelta(hours=8))
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 FX_CACHE = APP_DATA / "agy_usage_fx.json"
-CONVERSATION_CACHE_VERSION = 5
+CONVERSATION_CACHE_VERSION = 6
 FALLBACK_FX = 7.10
 DIRECT = build_opener(ProxyHandler({}))
 MODEL_IDS = {
     1318: "gemini-3.8-flash", 1319: "gemini-3.8-flash", 1322: "gemini-3.8-flash",
     1418: "gemini-4-argon", 1419: "gemini-4-argon",
-    1401: "claude-opus-5-5", 1035: "claude-sonnet-4-6",
+    1400: "claude-opus-5-5-low", 1401: "claude-opus-5-5", 1402: "claude-opus-5-5-high",
+    1404: "claude-sonnet-5-5-medium", 1035: "claude-sonnet-4-6",
+    1525: "gemini-4-hydrogen", 1526: "gemini-4-hydrogen", 1528: "gemini-4-hydrogen",
+    1530: "gemini-4-hydrogen-tiered-high",
+    1532: "gemini-4-neon", 1533: "gemini-4-neon", 1535: "gemini-4-neon",
+    1537: "gemini-pro-orchestrator-neon",
+    1669: "gemini-flash-worker-agy",
+    1681: "gemini-pro-orchestrator-argon",
 }
 
 
@@ -254,10 +263,26 @@ def error_diagnostic(payload):
         reason = "服务端容量不足"
     elif "quota" in text and ("429" in text or "resource_exhausted" in text):
         reason = "额度受限"
-    elif "deadline" in text or "timed out" in text:
+    elif "user location is not supported" in text:
+        reason = "地区或网络受限 (400)"
+    elif "deadline" in text or "timed out" in text or "i/o timeout" in text:
         reason = "请求超时"
-    elif "eof" in text or "stream was interrupted" in text or "connection reset" in text:
+    elif any(token in text for token in (
+        "eof", "stream was interrupted", "connection reset",
+        "forcibly closed by the remote host", "wsarecv", "wsasend",
+        "broken pipe", "proxyconnect", "tls handshake",
+    )):
         reason = "连接或响应流中断"
+    elif "not_found" in text or "code 404" in text:
+        reason = "服务端资源不存在 (404)"
+    elif "code 502" in text or "http 503" in text or "service is currently unavailable" in text:
+        reason = "服务暂不可用 (502/503)"
+    elif "internal (code 500)" in text or "internal error encountered" in text:
+        reason = "服务端内部错误 (500)"
+    elif "model output error" in text or "cannot both be empty" in text:
+        reason = "模型空输出异常"
+    elif "tool call id" in text or "expected tool step" in text:
+        reason = "执行器工具状态异常"
     else:
         reason = ""
     return next(iter(codes)) if len(codes) == 1 else "", reason
@@ -271,9 +296,49 @@ def call_errors(db, details, runs):
         matches[id(detail)].append(index)
     assigned = {}
     targets = defaultdict(set)
-    for key, _, name, planned, executing in runs:
-        if key and name:
-            targets[key].add((name, bool(planned and executing and planned != executing)))
+    timed_runs = []
+    unique_runs = set()
+    for key, end_step, name, planned, executing in runs:
+        if not name:
+            continue
+        composite = bool(planned and executing and planned != executing)
+        unique_runs.add((name, composite))
+        if key:
+            targets[key].add((name, composite))
+        if type(end_step) is int:
+            timed_runs.append((end_step, name, composite))
+    timed_runs.sort(key=lambda item: item[0])
+    detail_steps = sorted(
+        (step, detail[1], detail[2] or detail[1])
+        for step, detail in details.items() if detail and detail[1]
+    )
+
+    def infer_from_conversation(step_index):
+        # 1. Prefer the nearest preceding observed generation step in the same conversation.
+        prev_detail = None
+        for step, d_model, d_label in detail_steps:
+            if step <= step_index:
+                prev_detail = (d_model, d_label)
+            else:
+                break
+        if prev_detail is not None:
+            return prev_detail[0], prev_detail[1], False
+        # 2. Fall back to executor_metadata run covering or preceding this step.
+        covering = next(((name, composite) for end_step, name, composite in timed_runs if end_step >= step_index), None)
+        if covering is not None:
+            return covering[0], covering[0], covering[1]
+        if timed_runs:
+            _, name, composite = timed_runs[-1]
+            return name, name, composite
+        # 3. Single configured run or earliest observed generation in the conversation.
+        if len(unique_runs) == 1:
+            name, composite = next(iter(unique_runs))
+            return name, name, composite
+        if detail_steps:
+            _, d_model, d_label = detail_steps[0]
+            return d_model, d_label, False
+        return "", "", False
+
     columns = {row[1] for row in db.execute("PRAGMA table_info(steps)")}
     payload_column = "step_payload" if "step_payload" in columns else "NULL"
     for index, raw, payload in db.execute(
@@ -315,6 +380,15 @@ def call_errors(db, details, runs):
             if composite and "orchestrator" not in model.casefold():
                 label = "编排任务 · " + model
                 model = "orchestration:" + model
+        elif not model:
+            inferred_model, inferred_label, composite = infer_from_conversation(index)
+            if inferred_model:
+                model = inferred_model
+                label = inferred_label
+                source = "编排目标 · 阶段未知" if composite else "会话推断"
+                if composite and "orchestrator" not in model.casefold():
+                    label = "编排任务 · " + model
+                    model = "orchestration:" + model
         errors.append({
             "time": moment.isoformat(timespec="milliseconds"), "day": moment.date().isoformat(),
             "model": model, "label": label, "source": source, "reason": reason, "_message": marker,
@@ -378,7 +452,8 @@ def conversation_rows(path, *, health=False, context=False):
                 "recorded_phase": ("compaction" if index in checkpoints else "checkpoint") if step_type == 23 else phase,
             }
             if context and step_type == 15 and (status == 3 or used is not None):
-                snapshots.append({**identity, "context": used, "limit": limit, "breakdown": breakdown,
+                actual_ctx = (uncached + cached + written + output) if (status == 3 and (uncached + cached + written) > 0) else None
+                snapshots.append({**identity, "context": used, "actual": actual_ctx, "limit": limit, "breakdown": breakdown,
                                   "_model_tag": actual_tag or tag or read_number(marker, 1)})
             if status != 3 or not (uncached + cached + written + output):
                 continue
@@ -543,17 +618,25 @@ def count_tokens(row):
     return row["uncached"] + row["cached"] + row["written"] + row["output"]
 
 
+def effective_seconds(row):
+    duration = row.get("seconds")
+    if not duration or duration <= 0:
+        return None
+    ttft = row.get("ttft")
+    return duration + (ttft if ttft and ttft > 0 else 0)
+
+
 def aggregate(rows):
     sums = {key: sum(row[key] for row in rows) for key in ("uncached", "cached", "written", "output")}
     total_input = sums["uncached"] + sums["cached"] + sums["written"]
-    timed = [row for row in rows if row["seconds"]]
+    timed = [(row, secs) for row in rows if (secs := effective_seconds(row))]
     priced = [row for row in rows if row["usd"] is not None]
     converted = [row for row in priced if row["cny"] is not None]
     saved = [amount for row in rows if (amount := row["_savings"]) is not None]
     return {
         **sums, "calls": len(rows), "total": total_input + sums["output"],
         "hit": sums["cached"] / total_input if total_input else None,
-        "speed": sum(row["output"] for row in timed) / sum(row["seconds"] for row in timed) if timed else None,
+        "speed": sum(row["output"] for row, _ in timed) / sum(secs for _, secs in timed) if timed else None,
         "timed": len(timed), "usd": math.fsum(row["usd"] for row in priced) if priced else None,
         "cny": math.fsum(row["cny"] for row in converted) if converted else None,
         "priced": len(priced), "converted": len(converted), "unpriced": len(rows) - len(priced),
@@ -602,8 +685,33 @@ def dashboard_model_names(catalog, rows):
             by_id[group["id"]] = name
         order.setdefault(name, len(order))
 
+    LEGACY_FAMILIES = (
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("gemini-4-argon", "Gemini 4 Argon"),
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-opus-4-6", "Claude Opus 4.6"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+    )
+
+    def normalize_family(model_key, raw_label=""):
+        for candidate in (model_key, raw_label):
+            if not candidate:
+                continue
+            slug = re.sub(r"[\s_()]+", "-", candidate.strip().casefold()).strip("-")
+            for prefix, display in LEGACY_FAMILIES:
+                if slug == prefix or slug.startswith(prefix + "-"):
+                    return display
+        return None
+
     def picker_name(row):
-        return (by_id.get(row["model"]) or by_label.get(model_label(row.get("label") or ""))
+        model_key = row["model"]
+        base_id = re.sub(r"-(?:low|medium|high|xhigh|thinking|fast|minimal)$", "", model_key.casefold())
+        return (by_id.get(model_key) or by_id.get(base_id)
+                or by_label.get(model_label(row.get("label") or ""))
+                or by_label.get(model_family(row.get("label") or ""))
                 or by_id.get(MODEL_IDS.get(row.get("_model_tag"))))
 
     observed = defaultdict(set)
@@ -619,7 +727,13 @@ def dashboard_model_names(catalog, rows):
         model = row["model"]
         if not model:
             return ""
-        return picker_name(row) or aliases.get(model) or row.get("label") or model
+        if model.startswith("orchestration:"):
+            inner = model.removeprefix("orchestration:")
+            resolved = name_of({"model": inner, "label": inner})
+            return "编排任务 · " + (resolved or inner)
+        return (picker_name(row) or aliases.get(model)
+                or normalize_family(model, row.get("label") or "")
+                or row.get("label") or model)
 
     return name_of, order
 
@@ -686,7 +800,7 @@ def call_health(rows, errors, buckets, hourly, included, name_of, order, find_er
         if included(error):
             point = cell(error)
             point["errors"] += 1
-            if error.get("source") in ("请求目标", "编排目标 · 阶段未知"):
+            if error.get("source") in ("请求目标", "编排目标 · 阶段未知", "会话推断"):
                 point["target_only"] = point.get("target_only", 0) + 1
 
     models = []
@@ -749,7 +863,10 @@ def conversation_projects(app_data):
         if session in names or key not in projects:
             uri = re.search(r"file://[^\s\"\],]+", workspaces or "")
             fallback = unquote(urlsplit(uri[0]).path).rstrip("/").rsplit("/", 1)[-1] if uri else ""
-            projects[key] = (names.get(session) or fallback or key[:8]) if project else "未归属项目"
+            if project == "outside-of-project":
+                projects[key] = fallback or "项目外会话"
+            else:
+                projects[key] = (names.get(session) or fallback or key[:8]) if project else "未归属项目"
     return by_session, projects
 
 
@@ -840,10 +957,10 @@ def gemini_comparison(catalog, rows, prices, day, *, errors=(), is_failed=None):
             failures[key] += 1
     for key, item in options.items():
         group = samples[key]
-        timed = [r for r in group if r.get("seconds") and r["output"] > 0]
+        timed = [(r, secs) for r in group if r["output"] > 0 and (secs := effective_seconds(r))]
         ttft = [r["ttft"] for r in group if r.get("ttft") is not None and r["ttft"] > 0]
         item.update(calls=len(group) + failures[key], failures=failures[key], timed=len(timed), ttft_n=len(ttft),
-                    speed=sum(r["output"] for r in timed) / sum(r["seconds"] for r in timed) if timed else None,
+                    speed=sum(r["output"] for r, _ in timed) / sum(secs for _, secs in timed) if timed else None,
                     ttft=median(ttft) if ttft else None)
     return list(options.values())
 
@@ -1079,7 +1196,7 @@ def distinct_errors(entries, conversation, seen_messages, seen_digests):
 
 
 class Usage:
-    def __init__(self, app_data=APP_DATA, *, persist_history=False, fx_executor=None):
+    def __init__(self, app_data=APP_DATA, *, persist_history=False, fx_executor=None, max_cached=0):
         self.app_data = app_data
         self.cached = {}
         self.compactions = {}
@@ -1087,11 +1204,16 @@ class Usage:
         self.contexts = {}
         self.recorded_sessions = {}
         self.cached_unreadable = 0
+        self.max_cached = max_cached
         # The fingerprint includes the parser version, so an older cache can be rebuilt in place.
         self.history_file = app_data / "agy_usage_history_v4.json.gz" if persist_history else None
+        self.history_db = app_data / "agy_usage_history_v5.sqlite" if persist_history else None
         self.history_loaded = False
         self.history_dirty = False
+        self.dirty_paths = set()
+        self.removed_ids = set()
         self.history_write_due = 0
+        self._week_cache = None
         self.fx_range = None
         self.fx_rates = {}
         self.fx_checked = 0
@@ -1099,8 +1221,45 @@ class Usage:
         self.fx_executor = fx_executor
         self.fx_job = None
 
+    def _init_history_db(self, db):
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_cache ("
+            "id TEXT PRIMARY KEY, version TEXT NOT NULL, rows BLOB NOT NULL, "
+            "compactions INTEGER NOT NULL, errors BLOB NOT NULL)"
+        )
+
     def load_history(self):
         self.history_loaded = True
+        if self.history_db and self.history_db.is_file():
+            try:
+                with closing(sqlite3.connect(self.history_db, timeout=2)) as db:
+                    self._init_history_db(db)
+                    for key, version_raw, rows_blob, compactions, errors_blob in db.execute(
+                        "SELECT id, version, rows, compactions, errors FROM conversation_cache"
+                    ):
+                        if not UUID.fullmatch(key) or type(compactions) is not int:
+                            continue
+                        try:
+                            version = json.loads(version_raw)
+                            rows = json.loads(zlib.decompress(rows_blob).decode("utf-8"), object_hook=decode_history_bytes)
+                            errors = json.loads(zlib.decompress(errors_blob).decode("utf-8"), object_hook=decode_history_bytes)
+                        except (ValueError, TypeError, zlib.error, UnicodeDecodeError):
+                            continue
+                        if (not isinstance(version, list) or not version or version[0] != CONVERSATION_CACHE_VERSION
+                                or not isinstance(rows, list) or not isinstance(errors, list)
+                                or not all(map(valid_cached_usage, rows)) or not all(map(valid_cached_error, errors))):
+                            continue
+                        path = self.app_data / "conversations" / (key + ".db")
+                        self.cached[path] = (tuple(version), rows)
+                        self.compactions[path.stem] = compactions
+                        self.errors[path] = errors
+                return
+            except (OSError, sqlite3.Error):
+                pass
+        if not self.history_file:
+            return
         try:
             with gzip.open(self.history_file, "rt", encoding="utf-8") as stream:
                 records = json.load(stream, object_hook=decode_history_bytes)
@@ -1116,35 +1275,86 @@ class Usage:
                 self.cached[path] = (tuple(version), rows)
                 self.compactions[path.stem] = compactions
                 self.errors[path] = errors
+                self.dirty_paths.add(path)
+            if self.dirty_paths and self.history_db:
+                self.history_dirty = True
+                self.save_history()
         except (OSError, EOFError, ValueError, TypeError, OverflowError, AttributeError):
             pass
 
     def save_history(self):
-        records = {path.stem: (version, rows, self.compactions[path.stem], self.errors[path])
-                   for path, (version, rows) in self.cached.items()}
-        target = None
-        try:
-            payload = json.dumps(records, ensure_ascii=False, separators=(",", ":"), default=encode_history_bytes)
-            with NamedTemporaryFile(dir=self.history_file.parent, prefix=".agy-usage-history-", delete=False) as stream:
-                target = Path(stream.name)
-                stream.write(gzip.compress(payload.encode("utf-8"), compresslevel=1))
-            target.replace(self.history_file)
+        if not self.history_db or not (self.dirty_paths or self.removed_ids):
             self.history_dirty = False
-        except OSError:
+            return
+        try:
+            self.history_db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.history_db, timeout=2)) as db:
+                self._init_history_db(db)
+                with db:
+                    if self.removed_ids:
+                        db.executemany(
+                            "DELETE FROM conversation_cache WHERE id = ?",
+                            [(cid,) for cid in self.removed_ids],
+                        )
+                    updates = []
+                    for path in self.dirty_paths:
+                        entry = self.cached.get(path)
+                        if entry is None:
+                            continue
+                        version, rows = entry
+                        rows_blob = zlib.compress(
+                            json.dumps(rows, ensure_ascii=False, separators=(",", ":"), default=encode_history_bytes).encode("utf-8"),
+                            level=1,
+                        )
+                        errors_blob = zlib.compress(
+                            json.dumps(self.errors.get(path, []), ensure_ascii=False, separators=(",", ":"), default=encode_history_bytes).encode("utf-8"),
+                            level=1,
+                        )
+                        updates.append((
+                            path.stem,
+                            json.dumps(list(version), separators=(",", ":")),
+                            rows_blob,
+                            int(self.compactions.get(path.stem, 0)),
+                            errors_blob,
+                        ))
+                    if updates:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO conversation_cache (id, version, rows, compactions, errors) VALUES (?, ?, ?, ?, ?)",
+                            updates,
+                        )
+            self.dirty_paths.clear()
+            self.removed_ids.clear()
+            self.history_dirty = False
+        except (OSError, sqlite3.Error):
             pass
-        finally:
-            if target is not None:
-                try:
-                    target.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
     def forget_conversation(self, path):
         if self.cached.pop(path, None) is not None:
             self.history_dirty = True
+            self.dirty_paths.discard(path)
+            self.removed_ids.add(path.stem)
         self.compactions.pop(path.stem, None)
         self.errors.pop(path, None)
         self.contexts.pop(path, None)
+        step_stats = getattr(self, "step_stats", None)
+        if isinstance(step_stats, dict):
+            step_stats.pop(path, None)
+
+    def _evict_if_needed(self, keep_path):
+        if not self.max_cached or len(self.cached) <= self.max_cached:
+            return
+        for stale_path in list(self.cached):
+            if len(self.cached) <= self.max_cached:
+                break
+            if stale_path == keep_path:
+                continue
+            self.cached.pop(stale_path, None)
+            self.compactions.pop(stale_path.stem, None)
+            self.errors.pop(stale_path, None)
+            self.contexts.pop(stale_path, None)
+            step_stats = getattr(self, "step_stats", None)
+            if isinstance(step_stats, dict):
+                step_stats.pop(stale_path, None)
 
     def read_conversation(self, path, *, context=False):
         try:
@@ -1162,14 +1372,21 @@ class Usage:
         if (path not in self.cached or version != self.cached[path][0] or context and path not in self.contexts):
             rows, compactions, errors, *snapshots = conversation_rows(path, health=True, context=context)
             attribute_missing_models(rows)
+            self.cached.pop(path, None)
             self.cached[path] = (version, rows)
             self.compactions[path.stem] = compactions
             self.errors[path] = errors
             self.history_dirty = True
+            self.dirty_paths.add(path)
+            self.removed_ids.discard(path.stem)
             if context:
                 self.contexts[path] = snapshots[0]
             else:
                 self.contexts.pop(path, None)
+            self._evict_if_needed(path)
+        elif self.max_cached:
+            entry = self.cached.pop(path)
+            self.cached[path] = entry
         return self.cached[path][1]
 
     def scan(self, *, health=False):
@@ -1180,7 +1397,7 @@ class Usage:
         except sqlite3.Error:
             pass
         paths = sorted(p for p in (self.app_data / "conversations").glob("*.db") if UUID.fullmatch(p.stem))
-        if self.history_file and not self.history_loaded:
+        if (self.history_db or self.history_file) and not self.history_loaded:
             self.load_history()
         rows, problems = [], 0
         self.recorded_sessions = {}
@@ -1208,7 +1425,7 @@ class Usage:
                 latest = max(latest, max((error["time"] for error in failure_rows), default=""))
             if latest:
                 self.recorded_sessions[path.stem] = latest
-        if self.history_file:
+        if self.history_db or self.history_file:
             for obsolete in self.cached.keys() - set(paths):
                 self.forget_conversation(obsolete)
             if self.history_dirty and time.monotonic() >= self.history_write_due:
@@ -1230,15 +1447,74 @@ class Usage:
         errors = list(distinct_errors(self.errors.get(path, ()), conversation, set(), set())) if health else []
         return rows, errors
 
+    def _conversation_signatures(self):
+        folder = self.app_data / "conversations"
+        dbs = {}
+        wals = {}
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".db"):
+                        stem = name[:-3]
+                        if UUID.fullmatch(stem):
+                            try:
+                                st = entry.stat()
+                                dbs[stem] = (st.st_mtime_ns, st.st_size)
+                            except OSError:
+                                continue
+                    elif name.endswith(".db-wal"):
+                        stem = name[:-7]
+                        if UUID.fullmatch(stem):
+                            try:
+                                st = entry.stat()
+                                wals[stem] = (st.st_mtime_ns, st.st_size)
+                            except OSError:
+                                continue
+        except OSError:
+            return ()
+        return tuple(sorted((stem, db_sig, wals.get(stem)) for stem, db_sig in dbs.items()))
+
     def week_reference_usd(self):
         today = datetime.now(TZ).date()
         first = (today - timedelta(days=6)).isoformat()
         last = today.isoformat()
-        rows, _, _, problems = self.scan()
-        in_range = [row for row in rows if first <= row["day"] <= last]
-        if not in_range and not problems:
-            return 0
-        return reference_total(in_range, load_book(self.app_data))
+        prices = load_book(self.app_data)
+        signatures = self._conversation_signatures()
+        cache_key = (last, prices, signatures)
+        if self._week_cache is not None and self._week_cache[0] == cache_key:
+            return self._week_cache[1]
+        if (self.history_db or self.history_file) and not self.history_loaded:
+            self.load_history()
+        folder = self.app_data / "conversations"
+        paths = [folder / (stem + ".db") for stem, _, _ in signatures]
+        seen = set()
+        in_range = []
+        problems = 0
+        for path in paths:
+            try:
+                entries = self.read_conversation(path)
+            except FileNotFoundError:
+                problems += 1
+                continue
+            except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+                problems += 1
+                cached = self.cached.get(path)
+                if cached is None:
+                    continue
+                entries = cached[1]
+            recent = [entry for entry in entries if first <= entry["day"] <= last]
+            if recent:
+                in_range.extend(distinct_usage_rows(recent, path.stem, False, seen))
+        if self.history_db or self.history_file:
+            for obsolete in self.cached.keys() - set(paths):
+                self.forget_conversation(obsolete)
+            if self.history_dirty and time.monotonic() >= self.history_write_due:
+                self.history_write_due = time.monotonic() + 60
+                self.save_history()
+        total = 0 if (not in_range and not problems) else reference_total(in_range, prices)
+        self._week_cache = (cache_key, total)
+        return total
 
     def load_rates(self, first, last):
         bounds = (date.fromisoformat(first) - timedelta(days=7)).isoformat(), last
@@ -1426,8 +1702,8 @@ class Usage:
             for cid in groups.keys() | error_counts.keys():
                 items = groups[cid]
                 item = by_id[cid]
-                times = [row["seconds"] for row in items if row["seconds"]
-                         and row.get("recorded_phase") not in ("checkpoint", "compaction")]
+                times = [secs for row in items if row.get("recorded_phase") not in ("checkpoint", "compaction")
+                         and (secs := effective_seconds(row))]
                 session_usage.append({**item, **aggregate(items), "model_seconds": sum(times) if times else None,
                                       "errors": error_counts[cid]})
             session_usage.sort(key=lambda item: (item["updated"], item["id"]), reverse=True)
@@ -1577,7 +1853,7 @@ def desktop_services(app_data, *, https_port=None):
     for _, path in (candidates if https_port is not None else candidates[:6]):
         try:
             info = json.loads(path.read_bytes())
-            if isinstance(info, dict) and (https_port is None or info.get("httpsPort") == https_port):
+            if isinstance(info, dict) and (https_port is None or https_port in (info.get("httpsPort"), info.get("httpPort"))):
                 yield info
         except (OSError, ValueError):
             continue

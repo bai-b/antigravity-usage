@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 104) return;
+  if (window[key]?.version === 109) return;
   window[key]?.remove();
-  const state = window[key] = { version: 104, request: null };
+  const state = window[key] = { version: 109, request: null, needDashboard: false };
   const projectEvents = new AbortController();
   const sidebarSelector = '[role="navigation"][aria-label="Sidebar"], nav[aria-label="Sidebar"]';
   let dropSidebar;
@@ -287,7 +287,7 @@
     [data-agy-usage-status][data-icons] .agy-usage-reading {display:none}
     [data-agy-usage-status] .agy-usage-summary {padding-inline:6px}
     [data-agy-usage-status] .agy-usage-pill[hidden] {display:none}
-    .agy-composer-footer:has(> [data-agy-usage-slot]) [data-testid="model-selector-trigger"] > span:not([aria-hidden="true"],[data-icon],.google-symbols) {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .agy-composer-footer:has(> [data-agy-usage-slot]) [data-testid="model-selector-trigger"] > span:not([aria-hidden="true"],[data-icon],.google-symbols) {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.35}
     [data-agy-usage-launcher], .agy-usage-header-pill {display:inline-flex;align-items:center;gap:5px;flex:none;height:28px;padding:0 8px;border:0;border-radius:var(--agy-usage-radius-control);background:none;color:var(--agy-usage-dim);cursor:pointer;font:inherit;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;-webkit-app-region:no-drag}
     [data-agy-usage-launcher] {color:var(--agy-usage-ink);font-size:12.5px;font-weight:590;padding-inline:9px}
     :is([data-agy-usage-status] button,[data-agy-usage-launcher],.agy-usage-header-pill):hover {background:var(--agy-usage-hover);color:var(--agy-usage-ink)}
@@ -1257,25 +1257,69 @@
     }
   }
 
-  state.probe = () => ({
-    currentSession: document.visibilityState === "visible" && document.hasFocus() ? currentConversation() : null,
-    inputs: inputs().map(input => ({
-      id: conversation(input), model: model(input), windowMode: modelTrigger(input)?.dataset.contextWindow || "",
-      visibleSteps: [...(input.closest('[data-testid="conversation-view"]') ||
-        input.closest('[data-testid="overview-panel-host"], [data-side-panel-body]'))
-        ?.querySelectorAll("[data-step-list] > [data-step-index]") || []].map(step => Number(step.dataset.stepIndex))
-    })),
-    request: state.request,
-    displayChange: displayChanges,
-    fileAction: state.fileAction || null
-  });
+  state.probe = () => {
+    const visibleInputs = inputs();
+    const nativeSidebar = document.querySelector('[data-testid="conversation-list-sidebar"]');
+    return {
+      currentSession: document.visibilityState === "visible" && document.hasFocus() ? currentConversation() : null,
+      inputs: visibleInputs.map(input => ({
+        id: conversation(input), model: model(input), windowMode: modelTrigger(input)?.dataset.contextWindow || "",
+        visibleSteps: [...(input.closest('[data-testid="conversation-view"]') ||
+          input.closest('[data-testid="overview-panel-host"], [data-side-panel-body]'))
+          ?.querySelectorAll("[data-step-list] > [data-step-index]") || []].map(step => Number(step.dataset.stepIndex))
+      })),
+      mounted: visibleInputs.every(input => bars.get(input)?.isConnected) && (!nativeSidebar || Boolean(sidebarPanel?.isConnected)),
+      needDashboard: Boolean(state.needDashboard),
+      request: state.request,
+      displayChange: displayChanges,
+      fileAction: state.fileAction || null
+    };
+  };
+
+  let dashboardTheme = "";
+  let dashboardAssets = null;
+  let pendingDashboardOpen = null;
+  let pendingDashboardTimer;
+  function clearPendingDashboard() {
+    clearTimeout(pendingDashboardTimer);
+    pendingDashboardTimer = undefined;
+    pendingDashboardOpen = null;
+    state.needDashboard = false;
+  }
+
+  state.installDashboard = ({ html, css }) => {
+    dashboardAssets = { html, css };
+    state.needDashboard = false;
+    clearTimeout(pendingDashboardTimer);
+    pendingDashboardTimer = undefined;
+    const queued = pendingDashboardOpen;
+    pendingDashboardOpen = null;
+    if (queued && state.open && state.createDashboard) {
+      state.open(queued.id, queued.opener, queued.destination);
+    }
+  };
 
   state.install = ({ html, css, theme }) => {
     if (state.open) return;
-    styles.prepend(document.createTextNode(theme));
+    dashboardTheme = theme || "";
+    if (dashboardTheme) styles.prepend(document.createTextNode(dashboardTheme));
+    if (html != null && css != null) dashboardAssets = { html, css };
     state.open = (id, opener, destination) => {
       if (state.dismiss) return;
       overlay?.close();
+      if (!dashboardAssets || typeof state.createDashboard !== "function") {
+        pendingDashboardOpen = { id, opener, destination };
+        state.needDashboard = true;
+        clearTimeout(pendingDashboardTimer);
+        pendingDashboardTimer = setTimeout(() => {
+          if (!state.needDashboard) return;
+          clearPendingDashboard();
+          projectNotice("看板资源加载超时，请重试");
+        }, 6000);
+        return;
+      }
+      const { html, css } = dashboardAssets;
+      const theme = dashboardTheme;
       let serial = 0;
       const epoch = crypto.randomUUID();
       let pending;
@@ -1789,6 +1833,7 @@
     }
   };
   state.remove = () => {
+    clearPendingDashboard();
     projectEvents.abort();
     resetDrop();
     document.querySelector("[data-agy-project-notice]")?.remove();

@@ -27,6 +27,7 @@ UPDATE_LOCK = Lock()
 # Each forward or rollback attempt has a 95-second install and 18-second verification.
 UPDATE_RECOVERY_AFTER = 300
 INSTALLED_MARKER = Path.home() / ".gemini" / "config" / "plugins" / "agy-usage" / ".agy-usage-release"
+LOCAL_LOCK = Path.home() / ".gemini" / "config" / "plugins" / "agy-usage" / ".agy-usage-local-lock"
 
 
 class ReleaseRedirect(HTTPRedirectHandler):
@@ -105,6 +106,10 @@ def unpack(data, target, release):
             raise ValueError("安装包版本与发布信息不符")
         if not {f"{prefix}/runtime/python.exe", f"{prefix}/install.py"} <= set(archive.namelist()):
             raise ValueError("安装包缺少运行环境或安装程序")
+        composer_src = archive.read(f"{prefix}/composer_status.py").decode("utf-8", "ignore") if f"{prefix}/composer_status.py" in archive.namelist() else ""
+        usage_src = archive.read(f"{prefix}/usage.py").decode("utf-8", "ignore") if f"{prefix}/usage.py" in archive.namelist() else ""
+        if "httpPort" not in composer_src or 'info.get("httpPort")' not in usage_src:
+            raise ValueError("上游新版本尚未适配 Antigravity 2.40+ 的 HTTP 窗口协议，已阻止覆盖本地修复")
         archive.extractall(target)
     return target / prefix
 
@@ -164,6 +169,8 @@ def update_action(action, expected=None):
             return latest_release() | {"update": progress()}
         except (OSError, ValueError, KeyError, TypeError):
             return {"error": "暂时无法从 GitHub 检查更新。"}
+    if LOCAL_LOCK.is_file():
+        return {"error": "当前已启用本地优化锁（.agy-usage-local-lock），已阻止自动覆盖。如需升级到上游版，请先删除该文件。"}
     if not UPDATE_LOCK.acquire(blocking=False):
         return {"error": "正在准备另一项更新。"}
     try:

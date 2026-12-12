@@ -63,7 +63,7 @@
 }
 
 /* Toasts and file menus: macOS menu metrics, 12.5px labels, 8px corners. */
-.agy-usage-toast, [data-agy-file-menu] {
+.agy-usage-toast, [data-agy-file-menu], [data-agy-file-submenu] {
   box-sizing: border-box; margin: 0; color: var(--agy-usage-ink); background: var(--agy-usage-panel);
   border: 1px solid var(--agy-usage-line); border-radius: var(--agy-usage-radius-menu);
   box-shadow: var(--agy-usage-shadow); font: 12.5px/1.45 var(--agy-usage-font);
@@ -91,19 +91,28 @@
   :is(:is(html, :host) .seg, [data-agy-task-library] nav) > button { transition: none; }
 }
 
-/* Context menu */
-[data-agy-file-menu] { position: fixed; inset: auto; width: min(208px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); overflow: auto; padding: var(--agy-usage-menu-inset); }
-[data-agy-file-menu] button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 26px;
+/* Context menu, with a hover-open flyout for submenus (as on macOS and Windows) */
+:is([data-agy-file-menu], [data-agy-file-submenu]) {
+  position: fixed; inset: auto; width: min(208px, calc(100vw - 8px));
+  max-height: calc(100dvh - 8px); overflow: auto; padding: var(--agy-usage-menu-inset);
+}
+:is([data-agy-file-menu], [data-agy-file-submenu]) button {
+  display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 26px;
   padding: 3px 8px; border: 0; border-radius: var(--agy-usage-radius-sm); background: transparent;
-  color: inherit; font: inherit; text-align: start; cursor: pointer; }
-[data-agy-file-menu] button:is(:hover,:focus-visible) { background: var(--agy-usage-accent); color: #fff; }
-[data-agy-file-menu] button:focus-visible { outline: 1px solid var(--agy-usage-accent); outline-offset: -1px; }
-[data-agy-file-menu] button[aria-haspopup]::after, [data-agy-file-menu] button[data-back]::before {
+  color: inherit; font: inherit; text-align: start; cursor: pointer;
+}
+:is([data-agy-file-menu], [data-agy-file-submenu]) button:is(:hover,:focus-visible) {
+  background: var(--agy-usage-accent); color: #fff;
+}
+:is([data-agy-file-menu], [data-agy-file-submenu]) button:focus-visible {
+  outline: 1px solid var(--agy-usage-accent); outline-offset: -1px;
+}
+:is([data-agy-file-menu], [data-agy-file-submenu]) button[aria-haspopup]::after {
   content: ""; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg);
 }
-[data-agy-file-menu] button[data-back] { justify-content: start; gap: 10px; }
-[data-agy-file-menu] button[data-back]::before { transform: rotate(-135deg); }
-[data-agy-file-menu] hr { border: 0; border-top: 1px solid var(--agy-usage-line-soft); margin: 4px 6px; }
+:is([data-agy-file-menu], [data-agy-file-submenu]) hr {
+  border: 0; border-top: 1px solid var(--agy-usage-line-soft); margin: 4px 6px;
+}
 
 /* The same picker rules apply inside the dashboard shadow root and the desktop UI. */
 @scope (:is(:is(html, :host), [data-agy-usage-sidebar], [data-agy-task-library], [data-agy-task-panel])) {

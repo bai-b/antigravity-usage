@@ -93,28 +93,62 @@
   function chooseAction(items, trigger, x, y) {
     if (!HTMLElement.prototype.showPopover) return native.showContextMenu(items);
     return new Promise(resolve => {
+      const host = trigger.closest("dialog[open]") || document.body;
       const menu = document.createElement("div");
-      menu.popover = "auto";
+      // 两个 popover 都必须是 manual：auto 的 popover 会在子菜单上按下指针时先做
+      // light dismiss（关掉主菜单 → 连子菜单一起移除），点击就永远到不了按钮。
+      menu.popover = "manual";
       menu.setAttribute("data-agy-file-menu", "");
       menu.setAttribute("role", "menu");
       menu.setAttribute("aria-label", "链接操作");
       const previous = document.activeElement;
+      const owners = new WeakMap();
       let submenu;
+      let submenuOwner;
+      let openTimer = 0;
+      let closeTimer = 0;
+      const dropSub = () => {
+        clearTimeout(openTimer);
+        clearTimeout(closeTimer);
+        submenu?.remove();
+        submenu = undefined;
+        submenuOwner = undefined;
+      };
+      // 指针从主项移到子菜单要跨过 2px 缝隙，Chrome 有时先派发子菜单的 pointerenter、
+      // 再派发主菜单的 pointerleave，收起定时器就被重新排上了。所以到点先看真实悬停状态。
+      const settleDrop = () => {
+        if (menu.matches(":hover") || submenu?.matches(":hover")) {
+          closeTimer = setTimeout(settleDrop, 150);
+          return;
+        }
+        dropSub();
+      };
+      const scheduleDrop = () => { clearTimeout(closeTimer); closeTimer = setTimeout(settleDrop, 200); };
+      const lifecycle = new AbortController();
       const finish = (id, restore = false) => {
         if (dismissMenu !== finish) return;
         dismissMenu = undefined;
+        lifecycle.abort();
+        dropSub();
         menu.remove();
         if (restore && previous?.isConnected) previous.focus({preventScroll:true});
         resolve(id);
       };
       dismissMenu = finish;
-      function render(group, focusId) {
+      const inside = node => node instanceof Node && (menu.contains(node) || submenu?.contains(node));
+      document.addEventListener("pointerdown", event => {
+        if (!inside(event.target)) finish(undefined, true);
+      }, { capture: true, signal: lifecycle.signal });
+      addEventListener("resize", () => finish(undefined, true), { signal: lifecycle.signal });
+      addEventListener("scroll", event => {
+        if (!inside(event.target)) finish(undefined, true);
+      }, { capture: true, signal: lifecycle.signal });
+      function fill(container, group) {
         const buttons = [];
-        menu.replaceChildren();
+        container.replaceChildren();
         for (const item of group) {
           if (item.type === "separator") {
-            const line = document.createElement("hr");
-            menu.append(line);
+            container.append(document.createElement("hr"));
             continue;
           }
           const button = document.createElement("button");
@@ -122,48 +156,98 @@
           button.setAttribute("role", "menuitem");
           button.tabIndex = -1;
           button.textContent = item.label;
-          if (item.submenu) button.setAttribute("aria-haspopup","menu");
-          if (item.id === "back") button.dataset.back = "";
+          if (item.submenu) button.setAttribute("aria-haspopup", "menu");
+          owners.set(button, item);
           button.addEventListener("click", () => {
-            if (item.submenu) {
-              submenu = item;
-              render([{id:"back", label:item.label}, {type:"separator"}, ...item.submenu]);
-            } else if (item.id === "back") {
-              const parent = submenu;
-              submenu = null;
-              render(items, parent.id);
-            } else finish(item.id, true);
+            if (item.submenu) openSub(item, button, true);
+            else finish(item.id, true);
           });
-          menu.append(button);
+          // 系统菜单（macOS / Windows）的子菜单都是悬停即展开，点一下才出是网页的坏习惯。
+          button.addEventListener("pointerenter", event => {
+            if (event.pointerType === "touch") return;
+            clearTimeout(openTimer);
+            clearTimeout(closeTimer);
+            if (item.submenu) openTimer = setTimeout(() => openSub(item, button), 110);
+            else if (submenu) scheduleDrop();
+          });
+          container.append(button);
           buttons.push(button);
-          if (item.id === focusId) button.focus({preventScroll:true});
         }
-        if (!focusId) buttons[0]?.focus({preventScroll:true});
-        menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + "px";
-        menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + "px";
+        return buttons;
       }
+      function openSub(item, anchor, focusFirst) {
+        if (!item.submenu?.length) return;
+        if (submenuOwner === item && submenu) {
+          if (focusFirst) submenu.querySelector("button")?.focus({preventScroll:true});
+          return;
+        }
+        dropSub();
+        const sub = document.createElement("div");
+        sub.popover = "manual";
+        sub.setAttribute("data-agy-file-submenu", "");
+        sub.setAttribute("role", "menu");
+        sub.setAttribute("aria-label", item.label);
+        fill(sub, item.submenu);
+        host.append(sub);
+        sub.showPopover();
+        const rect = anchor.getBoundingClientRect();
+        const parent = (anchor.closest("[data-agy-file-menu]") || anchor).getBoundingClientRect();
+        const width = sub.offsetWidth;
+        const height = sub.offsetHeight;
+        const left = parent.right + 2 + width > innerWidth - 4 ? parent.left - width - 2 : parent.right + 2;
+        const top = rect.top - 4 + height > innerHeight - 4 ? innerHeight - height - 4 : rect.top - 4;
+        sub.style.left = Math.max(4, left) + "px";
+        sub.style.top = Math.max(4, top) + "px";
+        submenu = sub;
+        submenuOwner = item;
+        sub.addEventListener("pointerenter", () => { clearTimeout(closeTimer); clearTimeout(openTimer); });
+        sub.addEventListener("pointerleave", scheduleDrop);
+        sub.addEventListener("keydown", event => {
+          const buttons = [...sub.querySelectorAll("button")];
+          const index = buttons.indexOf(document.activeElement);
+          if (event.key === "Escape" || event.key === "ArrowLeft") {
+            dropSub();
+            anchor.focus({preventScroll:true});
+          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]
+              ?.focus({preventScroll:true});
+          } else if (event.key === "Enter" || event.key === " ") {
+            if (!event.repeat) buttons[index]?.click();
+          } else return;
+          event.preventDefault();
+          event.stopPropagation();
+        });
+        if (focusFirst) sub.querySelector("button")?.focus({preventScroll:true});
+      }
+      const buttons = fill(menu, items);
+      menu.addEventListener("pointerenter", () => { clearTimeout(closeTimer); });
+      menu.addEventListener("pointerleave", () => { if (submenu) scheduleDrop(); });
       menu.addEventListener("keydown", event => {
-        const buttons = [...menu.querySelectorAll("button")];
-        const index = buttons.indexOf(document.activeElement);
+        const list = [...menu.querySelectorAll("button")];
+        const index = list.indexOf(document.activeElement);
+        const current = owners.get(list[index]);
         if (event.key === "Escape") finish(undefined, true);
         else if (event.key === "Tab") { finish(undefined, true); return; }
         else if (event.key === "Enter" || event.key === " ") {
-          if (!event.repeat) buttons[index]?.click();
+          if (!event.repeat) list[index]?.click();
         }
-        else if (event.key === "ArrowLeft" && submenu) buttons[0].click();
-        else if (event.key === "ArrowRight" && buttons[index]?.hasAttribute("aria-haspopup")) buttons[index].click();
-        else if (event.key === "Home") buttons[0].focus();
-        else if (event.key === "End") buttons.at(-1).focus();
+        else if (event.key === "ArrowRight" && current?.submenu) openSub(current, list[index], true);
+        else if (event.key === "Home") list[0]?.focus({preventScroll:true});
+        else if (event.key === "End") list.at(-1)?.focus({preventScroll:true});
         else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length].focus();
+          list[(index + (event.key === "ArrowDown" ? 1 : -1) + list.length) % list.length]
+            .focus({preventScroll:true});
         } else return;
         event.preventDefault();
         event.stopPropagation();
       });
       menu.addEventListener("toggle", event => { if (event.newState === "closed") finish(); });
-      (trigger.closest("dialog[open]") || document.body).append(menu);
+      host.append(menu);
       menu.showPopover();
-      render(items);
+      // 尺寸要在 showPopover 之后才量得到；焦点也只有挂上 DOM 之后才给得进去。
+      menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + "px";
+      menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + "px";
+      buttons[0]?.focus({preventScroll:true});
     });
   }
 
