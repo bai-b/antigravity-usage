@@ -1,8 +1,8 @@
 (() => {
   const key = "__agyUsageStatus";
-  if (window[key]?.version === 109) return;
+  if (window[key]?.version === 110) return;
   window[key]?.remove();
-  const state = window[key] = { version: 109, request: null, needDashboard: false };
+  const state = window[key] = { version: 110, request: null, needDashboard: false };
   const projectEvents = new AbortController();
   const sidebarSelector = '[role="navigation"][aria-label="Sidebar"], nav[aria-label="Sidebar"]';
   let dropSidebar;
@@ -287,7 +287,7 @@
     [data-agy-usage-status][data-icons] .agy-usage-reading {display:none}
     [data-agy-usage-status] .agy-usage-summary {padding-inline:6px}
     [data-agy-usage-status] .agy-usage-pill[hidden] {display:none}
-    .agy-composer-footer:has(> [data-agy-usage-slot]) [data-testid="model-selector-trigger"] > span:not([aria-hidden="true"],[data-icon],.google-symbols) {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.35}
+    .agy-composer-footer:has(> [data-agy-usage-slot]) [data-testid="model-selector-trigger"] > span:not([aria-hidden="true"],[data-icon],.google-symbols) {white-space:nowrap;overflow-x:clip;overflow-y:visible;text-overflow:ellipsis}
     [data-agy-usage-launcher], .agy-usage-header-pill {display:inline-flex;align-items:center;gap:5px;flex:none;height:28px;padding:0 8px;border:0;border-radius:var(--agy-usage-radius-control);background:none;color:var(--agy-usage-dim);cursor:pointer;font:inherit;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;-webkit-app-region:no-drag}
     [data-agy-usage-launcher] {color:var(--agy-usage-ink);font-size:12.5px;font-weight:590;padding-inline:9px}
     :is([data-agy-usage-status] button,[data-agy-usage-launcher],.agy-usage-header-pill):hover {background:var(--agy-usage-hover);color:var(--agy-usage-ink)}

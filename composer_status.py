@@ -48,7 +48,7 @@ IPC_READY = b"agy-usage:ready"
 IPC_WAITING = b"agy-usage:waiting"
 IPC_DETACH = b"agy-usage:detach"
 WEB = ROOT / "web"
-BAR_VERSION = 109
+BAR_VERSION = 110
 BAR = (WEB / "composer-status.js").read_text(encoding="utf-8")
 BASE_ASSETS = json.dumps({"theme": (WEB / "theme.css").read_text(encoding="utf-8")})
 INSTALL = (
